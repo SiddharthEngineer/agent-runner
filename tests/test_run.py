@@ -346,8 +346,24 @@ def test_versions_sync_failure_notifies_once_per_cause(runner):
     runner(STUB_VERSIONS_EXIT="4")  # not set up for releases: quiet, and the cause is cleared
     assert len(notices()) == 1 and runner.runs_log().count("versions engineerfamily: exit 3") == 1  # logged once too
     runner(STUB_VERSIONS_EXIT="1")
-    assert len(notices()) == 2 and "versions sync for engineerfamily failed" in notices()[1]
+    runner(STUB_VERSIONS_EXIT="1")
+    assert len(notices()) == 1  # a failure (usually a GitHub 5xx) waits for 3 in a row
+    runner(STUB_VERSIONS_EXIT="1")
+    assert len(notices()) == 2 and "versions sync for engineerfamily failed 3 times in a row" in notices()[1]
+    runner(STUB_VERSIONS_EXIT="1")
+    assert len(notices()) == 2  # same cause: no repeat
     assert runner.out.returncode == 0
+
+
+def test_transient_versions_sync_failures_stay_quiet(runner):
+    runner.register("engineerfamily")
+    notices = lambda: [c for c in runner.calls() if c.startswith("inbox notify") and "versions sync for" in c]
+    for _ in range(3):  # fail, fail, recover: the streak resets
+        runner(STUB_VERSIONS_EXIT="1")
+        runner(STUB_VERSIONS_EXIT="1")
+        runner(STUB_VERSIONS_EXIT="0")
+    assert notices() == []
+    assert "failure 2 in a row" in runner.runs_log()
 
 
 def test_failed_preprod_redeploy_notifies(runner):

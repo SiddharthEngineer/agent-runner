@@ -66,25 +66,36 @@ if ! qerr=$("${Q[@]}" list 2>&1 >/dev/null); then
 fi
 
 # versions_sync <repo>: tag the PRs merged since the newest tag and move the minor's pre-release (versions.py; it exits 4,
-# quietly, for a repo without [release]). A failure or exit 3 (waiting for the user's promote) sends one notice per cause
-# ($STATE/versions/<repo>.notice holds the last one); it never stops the tick or a preprod redeploy.
+# quietly, for a repo without [release]). Exit 3 (waiting for the user's promote) sends one notice per cause at once. Any
+# other failure is usually a GitHub 5xx that the next tick gets past, so it notifies only once the sync has failed
+# VERSIONS_NOTIFY_AFTER times in a row ($STATE/versions/<repo>.fails counts them), then once per cause
+# ($STATE/versions/<repo>.notice holds the last one). It never stops the tick or a preprod redeploy.
+VERSIONS_NOTIFY_AFTER=${VERSIONS_NOTIFY_AFTER:-3}
 versions_sync() {
-    local out rc cause seen=$STATE/versions/$1.notice what
+    local out rc cause seen=$STATE/versions/$1.notice fails=$STATE/versions/$1.fails n= what
     out=$(python3 "$HERE/versions.py" sync "$1" 2>&1)
     rc=$?
     case $rc in
         0|4) [ -n "$out" ] && [ "$rc" = 0 ] && say "versions $1: ${out//$'\n'/ · }"
-             rm -f "$seen"
+             rm -f "$seen" "$fails"
              return 0 ;;
     esac
+    mkdir -p "$STATE/versions"
     cause=$(printf '%s\n' "$out" | tail -n1)
     [ -n "$cause" ] || cause="exit $rc"
+    if [ "$rc" = 3 ]; then
+        rm -f "$fails"
+    else
+        n=$(( $(cat "$fails" 2>/dev/null || echo 0) + 1 ))
+        printf '%s\n' "$n" > "$fails"
+    fi
     [ -f "$seen" ] && [ "$(cat "$seen")" = "$cause" ] && return 0  # logged and notified when it first happened
-    say "versions $1: exit $rc${out:+: ${out//$'\n'/ · }}"
+    say "versions $1: exit $rc${out:+: ${out//$'\n'/ · }}${n:+ (failure $n in a row)}"
     [ -n "${AGENT_INBOX_REPO:-}" ] || return 0
+    [ -n "$n" ] && [ "$n" -lt "$VERSIONS_NOTIFY_AFTER" ] && return 0  # likely transient: the next tick retries
     what="failed"
     [ "$rc" = 3 ] && what="waits for a promote"
-    mkdir -p "$STATE/versions"
+    [ -n "$n" ] && what="failed $n times in a row"
     python3 "$HERE/inbox.py" notify --project "$1" --title "versions sync for $1 $what" --body "\`agent-runner versions sync $1\` exited $rc:
 
 $cause
