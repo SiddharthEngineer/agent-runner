@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agent ↔ user inbox: issues in a private GitHub repo, plus an optional ntfy push.
+"""Agent ↔ user inbox: issues in a GitHub repo (public today: anyone can comment), plus an optional ntfy push.
 
 Usage:
   inbox.py ask <key> --title T --body-file F    open an `agent-question` issue; the item waits for your reply
@@ -12,7 +12,11 @@ Usage:
 <key> is a queue key (`<repo>/<slug>`, or a bare slug only one repo has). Issues are labelled with the item's repo.
 
 Config (~/.config/agent-runner/env, or the environment):
-  AGENT_INBOX_REPO  owner/name of the private inbox repo (required)
+  AGENT_INBOX_REPO  owner/name of the inbox repo (required)
+  AGENT_INBOX_TRUSTED_AUTHORS
+                    comma-separated GitHub logins whose replies count as your answer. Unset: the inbox repo's
+                    owner. Set but empty: nobody (poll accepts no answers). Replies by anyone else are ignored, so a
+                    stranger's comment on a public inbox never reaches an agent's prompt.
   NTFY_TOPIC        optional ntfy.sh topic. GitHub doesn't push-notify you about issues your own account
                     opens, so without this you only see them in the app's inbox.
 Never put personal data, secrets or job data in a title or body: link to files on the VPS instead.
@@ -33,7 +37,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import config  # noqa: E402
 
-MARKER = "<!-- agent-runner -->"  # tags comments the agent wrote, so any other comment is your answer
+MARKER = "<!-- agent-runner -->"  # tags comments the agent wrote; other comments by a trusted author are your answer
 LEGACY_MARKERS = ("<!-- strelitzia-agent -->", "<!-- applypilot-agent -->")  # on comments written before the renames
 PROJECT_LABEL = "strelitzia"
 load_env = config.load_env
@@ -66,6 +70,30 @@ def public_text(text: str) -> str:
 
 def by_agent(body: str) -> bool:
     return any(marker in body for marker in (MARKER, *LEGACY_MARKERS))
+
+
+def trusted_authors() -> set[str]:
+    """Logins whose comments count as answers (lower-cased). Fails closed: an empty set trusts nobody."""
+    value = os.environ.get("AGENT_INBOX_TRUSTED_AUTHORS")
+    if value is None:
+        owner = repo().partition("/")[0]
+        return {owner.lower()} if owner else set()
+    return {login.strip().lower() for login in value.split(",") if login.strip()}
+
+
+def answer_comments(comments: list, trusted: set[str]) -> tuple[list[str], int]:
+    """(bodies of trusted non-agent comments, how many non-agent comments were ignored as untrusted)."""
+    replies, ignored = [], 0
+    for c in comments:
+        body = c.get("body") or ""
+        if by_agent(body):
+            continue
+        login = ((c.get("author") or {}).get("login") or "").lower()
+        if login and login in trusted:
+            replies.append(body)
+        else:
+            ignored += 1
+    return replies, ignored
 
 
 def queue_item(ref: str) -> tuple[str, dict] | None:
@@ -152,11 +180,17 @@ def cmd_comment(args: argparse.Namespace) -> int:
 def cmd_poll(_: argparse.Namespace) -> int:
     from buildqueue import load  # same directory
 
+    trusted = trusted_authors()
+    if not trusted:
+        print("inbox poll: AGENT_INBOX_TRUSTED_AUTHORS is empty, so no answers are accepted", file=sys.stderr)
     for slug, it in load()["items"].items():
         if it["status"] != "waiting-answer" or not it.get("issue"):
             continue
         issue = json.loads(gh("issue", "view", str(it["issue"]), "--repo", repo(), "--json", "comments"))
-        replies = [c["body"] for c in issue["comments"] if not by_agent(c["body"])]
+        replies, ignored = answer_comments(issue.get("comments") or [], trusted)
+        if ignored:
+            print(f"{slug}: ignored {ignored} reply(ies) on #{it['issue']} from authors not in AGENT_INBOX_TRUSTED_AUTHORS",
+                  file=sys.stderr)
         if not replies:
             continue
         buildqueue("answer", slug, "\n\n".join(replies))
