@@ -201,8 +201,10 @@ Every 5 minutes, for every registered repo, with at most one Claude run at a tim
 
 **Cost lines.** After every Claude run (implementer, review, re-review, preprod, resolve) `usage.py cost` reads the last result
 line of that run's log (`--output-format json`) and adds one line to `runs.log`:
-`<time> cost <repo>/<slug> <role> <model> turns=N in=… cache_read=… cache_write=… out=… usd=0.00` (`usd` is the API-equivalent
-cost Claude reports, not a subscription charge; a run with no result line, e.g. killed by the timeout, adds none).
+`<time> cost <repo>/<slug> <role> <model> turns=N in=… cache_read=… cache_write=… out=… session=<id> total_usd=… usd=0.00`
+(`usd` is the API-equivalent cost of this run, not a subscription charge; a run with no result line, e.g. killed by the
+timeout, adds none). Claude reports a resumed session's cost since it began (`total_usd`), so `usd` subtracts the newest
+earlier `total_usd` of the same session: a fix round shows its own cost, not the first run's too.
 `agent-runner usage report --days 7` sums them.
 
 **Item lifecycle:** `queued → running → done` for `low` plans; `running → awaiting-review → (validator) → awaiting-preprod →
@@ -216,9 +218,9 @@ item is `done` or `cancelled`. A "merged; N steps left for you" notice with step
 closes its notices.
 
 **Validator, review stage.** Each tick, before any new implementer run, the oldest `awaiting-review` item gets one
-fresh-context Opus run (1 h at most) in a detached checkout of the PR head (`worktrees/<repo>/review-<pr>`, removed after). It
+fresh-context Opus run (1 h at most; `AGENT_REVIEW_MODEL` overrides the model) in a detached checkout of the PR head (`worktrees/<repo>/review-<pr>`, removed after). It
 never sees the implementer's session: its prompt ([prompts/review-pr.md](prompts/review-pr.md)) is the plan, the PR diff and the
-repo's full validation. It runs `/code-review`, posts one `gh pr review --comment` (GitHub won't let the runner's account
+repo's full validation. It runs `/code-review medium`, posts one `gh pr review --comment` (GitHub won't let the runner's account
 approve its own PR) and writes `results/<repo>/<slug>.review.json` (`approve | changes | blocked`, a summary, findings).
 - `approve` → `awaiting-preprod`, or merged after green CI when the repo has no preprod.
 - `changes` → a **fix round**: re-queued for the implementer with the review as a note ("Review validator, round N/3"),

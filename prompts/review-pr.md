@@ -7,7 +7,7 @@ Steps:
 1. Read the plan in full: its Goal, every task's **Files:** and **What:**, and its Validation section.
 2. Read the diff: `gh pr diff {pr} --repo {repo}`.
 3. Run the repo's full validation: `{validate_full}`. Note each failing step.
-4. Run the `/code-review` skill on the diff.
+4. Run the `/code-review` skill on the diff at medium effort: `/code-review medium`.
 5. Check each finding against the plan's Goal and Files. Keep only real defects: a bug, a failing check, a test weakened to pass,
    or something the plan requires that is missing. Style, naming and taste are never defects.
    A change the user asked for in a `/fix` PR comment is in scope, even where the plan doesn't name it.

@@ -618,8 +618,9 @@ result_file=sys.argv[5], validate_full=sys.argv[6], since_sha=sys.argv[7], label
             "$HERE/prompts/rereview-pr.md" "$GH_REPO" "$pr" "$(pr_plan "$rwt")" "$rresult" "$VALIDATE_FULL" "$since" "$label" \
             "$findings")
     else
-        model=claude-opus-5-5
-        mode="review, opus"
+        model=${AGENT_REVIEW_MODEL:-claude-opus-5-5}
+        model_name=${model#claude-}
+        mode="review, ${model_name%%-[0-9]*}"
         role=review
         limit=1h
         vprompt=$(python3 -c 'import sys; print(open(sys.argv[1]).read().format(repo=sys.argv[2], pr=sys.argv[3], plan_path=sys.argv[4],

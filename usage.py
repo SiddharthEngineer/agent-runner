@@ -21,7 +21,10 @@ Usage:
   usage.py status    both windows, every rule's verdict and which one holds the queue
   usage.py cost <log> --role R --key K --model M [--after BYTES]
                      one `cost` line from the last `--output-format json` result in the log, past its first BYTES
-                     (what the log held before this run; nothing if it has none); run.sh appends it to runs.log
+                     (what the log held before this run; nothing if it has none); run.sh appends it to runs.log.
+                     A resumed session's result reports its cost since the session began, so the line carries
+                     `session=<id> total_usd=<that>` and `usd=` is that less the newest earlier runs.log line's
+                     total_usd for the same session: this run's own cost.
   usage.py report [--days N]
                      the `cost` lines of runs.log over the last N days (7), summed by role and by repo: runs, turns, USD.
                      USD is the API-equivalent cost Claude reports, not a subscription charge.
@@ -379,8 +382,23 @@ def cmd_status() -> int:
 COST_RE = re.compile(r"^(\S+) cost (\S+) (\S+) (\S+) turns=(\d+) .*\busd=([0-9.]+)\s*$")
 
 
-def cost_line(lines: list[str], role: str, key: str, model: str) -> str | None:
-    """The `cost` line for the last result line in a run log, or None when the log has none."""
+COST_SESSION_RE = re.compile(r"\bsession=(\S+) total_usd=([0-9.]+)\b")
+
+
+def prior_total(runs_log: list[str], session: str) -> float:
+    """The newest `total_usd` that runs.log holds for `session` (0 when none): what its earlier runs already cost."""
+    for line in reversed(runs_log):
+        m = COST_SESSION_RE.search(line)
+        if m and m[1] == session:
+            return float(m[2])
+    return 0.0
+
+
+def cost_line(lines: list[str], role: str, key: str, model: str, runs_log: list[str] | None = None) -> str | None:
+    """The `cost` line for the last result line in a run log, or None when the log has none.
+
+    `usage` in a result covers this process only, but `total_cost_usd` covers the whole session, earlier runs of a
+    `--resume`d one included; `runs_log` (runs.log's lines) supplies what those earlier runs cost."""
     for line in reversed(lines):
         try:
             data = json.loads(line)
@@ -392,9 +410,14 @@ def cost_line(lines: list[str], role: str, key: str, model: str) -> str | None:
         tokens = {name: int(u.get(field) or 0) for name, field in (
             ("in", "input_tokens"), ("cache_read", "cache_read_input_tokens"),
             ("cache_write", "cache_creation_input_tokens"), ("out", "output_tokens"))}
+        total = float(data.get("total_cost_usd") or 0)
+        session = data.get("session_id")
+        tail = f"usd={total:.2f}"
+        if isinstance(session, str) and re.fullmatch(r"[\w-]+", session):
+            usd = max(total - prior_total(runs_log or [], session), 0.0)
+            tail = f"session={session} total_usd={total:.4f} usd={usd:.2f}"
         return (f"cost {key} {role} {model} turns={int(data.get('num_turns') or 0)} "
-                + " ".join(f"{k}={v}" for k, v in tokens.items())
-                + f" usd={float(data.get('total_cost_usd') or 0):.2f}")
+                + " ".join(f"{k}={v}" for k, v in tokens.items()) + " " + tail)
     return None
 
 
@@ -411,7 +434,9 @@ def cmd_cost(args: list[str]) -> int:
             lines = f.read().decode(errors="replace").splitlines()
     except OSError:
         return 0
-    line = cost_line(lines, role=args[2], key=args[4], model=args[6])
+    runs = config.state_dir() / "runs.log"
+    runs_log = runs.read_text(errors="replace").splitlines() if runs.exists() else []
+    line = cost_line(lines, role=args[2], key=args[4], model=args[6], runs_log=runs_log)
     if line:
         print(line)
     return 0
