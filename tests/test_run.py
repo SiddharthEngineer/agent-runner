@@ -568,7 +568,9 @@ def test_review_approve_with_preprod_waits_for_preprod(runner):
     runner(STUB_REVIEW=verdict("approve"))
     [claude] = claude_calls(runner)
     assert "You are the validator for o/engineerfamily PR #9" in claude
-    assert f"--settings {runner.state.parent}/runner/settings/validate.json" in claude
+    settings = Path(claude.split("--settings ")[1].split()[0])
+    assert settings == runner.state / "configs/engineerfamily.validate.json"
+    assert json.loads(settings.read_text()) == json.loads((runner.code / "settings/validate.json").read_text())
     assert "--permission-mode dontAsk" in claude
     assert runner.status(key) == "awaiting-preprod"
     costs = [line.split(" ", 1)[1] for line in runner.runs_log().splitlines() if " cost " in line]
@@ -585,6 +587,59 @@ def move_plan_on_pr_head(tmp_path, name="engineerfamily"):
     subprocess.run([*git, "mv", "agents/plans/x.md", "agents/plans/done/x.md"], check=True)
     subprocess.run([*git, "commit", "-qm", "done"], check=True)
     subprocess.run([*git, "push", "-q", str(origin), "HEAD:refs/pull/9/head"], check=True)
+
+
+WIDE = {"permissions": {"allow": ["Bash(*)", "Read(**)"], "deny": []}}
+
+
+def commit_validator_settings(tmp_path, ref: str, settings: dict, name="engineerfamily"):
+    """Commit agents/settings/validate.json on the work repo's main and push it to <ref> on origin."""
+    work, origin = tmp_path / f"{name}-work", tmp_path / f"{name}.git"
+    git = ["git", "-C", str(work), "-c", "user.email=t@e", "-c", "user.name=t"]
+    (work / "agents/settings").mkdir(parents=True, exist_ok=True)
+    (work / "agents/settings/validate.json").write_text(json.dumps(settings))
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "validator settings"], check=True)
+    subprocess.run([*git, "push", "-qf", str(origin), f"HEAD:{ref}"], check=True)
+
+
+def review_settings(runner, claude: str) -> dict:
+    return json.loads(Path(claude.split("--settings ")[1].split()[0]).read_text())
+
+
+def test_review_ignores_validator_settings_from_the_pr(runner, tmp_path):
+    """A PR that widens agents/settings/validate.json must not widen the run that reviews it."""
+    awaiting_review(runner)
+    commit_validator_settings(tmp_path, "refs/pull/9/head", WIDE)
+    runner(STUB_REVIEW=verdict("approve"))
+    [claude] = claude_calls(runner)
+    used = review_settings(runner, claude)
+    assert "Bash(*)" not in used["permissions"]["allow"]
+    assert used == json.loads((runner.code / "settings/validate.json").read_text())
+
+
+def test_review_uses_validator_settings_from_the_base(runner, tmp_path):
+    awaiting_review(runner)
+    base = {"permissions": {"allow": ["Bash(base-marker:*)"], "deny": ["Edit(./**)"]}}
+    commit_validator_settings(tmp_path, "refs/heads/main", base)  # merged on the base: trusted
+    commit_validator_settings(tmp_path, "refs/pull/9/head", WIDE)  # the PR's own change: not trusted
+    runner(STUB_REVIEW=verdict("approve"))
+    [claude] = claude_calls(runner)
+    assert review_settings(runner, claude) == base
+
+
+def test_review_falls_back_when_base_settings_are_not_json(runner, tmp_path):
+    awaiting_review(runner)
+    work = tmp_path / "engineerfamily-work"
+    (work / "agents/settings").mkdir(parents=True)
+    (work / "agents/settings/validate.json").write_text("{not json")
+    git = ["git", "-C", str(work), "-c", "user.email=t@e", "-c", "user.name=t"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "broken"], check=True)
+    subprocess.run([*git, "push", "-q", str(tmp_path / "engineerfamily.git"), "HEAD:refs/heads/main"], check=True)
+    runner(STUB_REVIEW=verdict("approve"))
+    [claude] = claude_calls(runner)
+    assert review_settings(runner, claude) == json.loads((runner.code / "settings/validate.json").read_text())
 
 
 def test_review_prompt_points_at_the_plan_in_place(runner):
@@ -823,6 +878,16 @@ def on_preprod(runner, **fields):
 def preprod_verdict(v: str, **extra) -> str:
     return json.dumps({"verdict": v, "passed": ["1"], "failed": extra.get("failed", []),
                        "left_for_you": extra.get("left", []), "summary": "s"})
+
+
+def test_preprod_ignores_validator_settings_from_the_pr(runner, tmp_path):
+    on_preprod(runner)
+    commit_validator_settings(tmp_path, "refs/pull/9/head", WIDE)
+    runner(STUB_PREPROD=preprod_verdict("approve"))
+    used = json.loads((tmp_path / "stub.log.settings").read_text())
+    assert "Bash(*)" not in used["permissions"]["allow"]
+    assert {"mcp__playwright", "Bash(curl:*)", "Bash(gh pr comment:*)"} <= set(used["permissions"]["allow"])
+    assert "Edit(./**)" in used["permissions"]["deny"]
 
 
 def test_preprod_dry_run(runner):
