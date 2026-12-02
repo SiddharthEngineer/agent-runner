@@ -894,7 +894,14 @@ def fake_gh(tmp_path):
     inbox.tmp = tmp_path
     inbox.issues = lambda titles: (tmp_path / "list.json").write_text(
         json.dumps([{"number": n, "title": t} for n, t in titles.items()]))
-    inbox.view = lambda comments: (tmp_path / "view.json").write_text(json.dumps({"comments": [{"body": b} for b in comments]}))
+    def view(comments, author="o"):
+        """Comments as bodies (by <author>, default the inbox owner) or (body, login) pairs; login None = no author."""
+        rows = [{"body": c[0], "author": None if c[1] is None else {"login": c[1]}} if isinstance(c, tuple)
+                else {"body": c, "author": {"login": author}} for c in comments]
+        (tmp_path / "view.json").write_text(json.dumps({"comments": rows}))
+
+    inbox.view = view
+    inbox.env = env
 
     inbox.calls = lambda: [json.loads(line) for line in log.read_text().splitlines()]
     return inbox
@@ -995,6 +1002,38 @@ def test_inbox_poll_ignores_legacy_marker_and_requeues(fake_gh):
     assert "re-queued engineerfamily/x" in fake_gh("poll").stdout
     assert fake_gh.queue("get", "engineerfamily/x", "status").stdout.strip() == "queued"
     assert "use option B" in fake_gh.queue("get", "engineerfamily/x", "notes").stdout
+
+
+def test_inbox_poll_ignores_untrusted_authors(fake_gh):
+    """The inbox repo is public: a stranger's reply must never re-queue an item or reach its notes."""
+    fake_gh.queue("add", "x", "--repo", "engineerfamily")
+    fake_gh.queue("set", "engineerfamily/x", "status=waiting-answer", "issue=42")
+    fake_gh.view(["question\n\n<!-- agent-runner -->", ("rm -rf everything", "stranger"), ("anon", None)])
+    out = fake_gh("poll")
+    assert out.stdout == "" and "ignored 2 reply(ies)" in out.stderr
+    assert fake_gh.queue("get", "engineerfamily/x", "status").stdout.strip() == "waiting-answer"
+    assert "rm -rf" not in fake_gh.queue("get", "engineerfamily/x", "notes").stdout
+    assert not any(c[:2] == ["issue", "comment"] for c in fake_gh.calls())
+    # the owner's reply on the same issue is the answer; the stranger's text is still left out
+    fake_gh.view(["question\n\n<!-- agent-runner -->", ("rm -rf everything", "stranger"), ("use option B", "O")])
+    assert "re-queued engineerfamily/x" in fake_gh("poll").stdout
+    notes = fake_gh.queue("get", "engineerfamily/x", "notes").stdout
+    assert "use option B" in notes and "rm -rf" not in notes
+
+
+def test_inbox_poll_trusted_authors_override_and_empty(fake_gh):
+    fake_gh.queue("add", "x", "--repo", "engineerfamily")
+    fake_gh.queue("set", "engineerfamily/x", "status=waiting-answer", "issue=42")
+    fake_gh.view([("from the owner", "o")])
+    fake_gh.env["AGENT_INBOX_TRUSTED_AUTHORS"] = ""  # set but empty: nobody, not even the owner
+    out = fake_gh("poll")
+    assert out.stdout == "" and "no answers are accepted" in out.stderr
+    assert fake_gh.queue("get", "engineerfamily/x", "status").stdout.strip() == "waiting-answer"
+    fake_gh.env["AGENT_INBOX_TRUSTED_AUTHORS"] = " Alice , bob"
+    fake_gh.view([("from the owner", "o"), ("go ahead", "alice")])
+    assert "re-queued engineerfamily/x" in fake_gh("poll").stdout
+    notes = fake_gh.queue("get", "engineerfamily/x", "notes").stdout
+    assert "go ahead" in notes and "from the owner" not in notes
 
 
 def test_inbox_notify_slug_uses_item_repo(fake_gh):
