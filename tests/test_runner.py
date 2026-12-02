@@ -923,6 +923,31 @@ def test_inbox_comment_close(fake_gh):
     assert calls[1] == ["issue", "close", "42", "--repo", "o/r"]
 
 
+
+def test_inbox_redacts_secrets_and_raw_bodies_before_posting(fake_gh):
+    pat = "ghp_" + "a" * 36
+    body = ("versions: release list failed: 504 body: \"<!DOCTYPE html><html>page</html>\"\n"
+            f"token={pat}\nAuthorization: Bearer abc.def\nhttps://user:pw@host.example/x\n"
+            "Log: /home/dev/x.log. Last result: {\"status\": \"blocked\"}\n" + "z" * 900)
+    assert fake_gh("notify", "--title", f"[x] fail {pat}", "--body", body).returncode == 0
+    assert fake_gh("comment", "42", "--body", body).returncode == 0
+    create = next(c for c in fake_gh.calls() if c[:2] == ["issue", "create"])
+    comment = next(c for c in fake_gh.calls() if c[:2] == ["issue", "comment"])
+    title = create[create.index("--title") + 1]
+    for text in (title, create[create.index("--body") + 1], comment[-1]):
+        assert pat not in text and "abc.def" not in text and ":pw@" not in text and "DOCTYPE" not in text
+    posted = comment[-1]
+    assert "[redacted]" in posted and "body: [response body omitted]" in posted
+    assert 'Last result: {"status": "blocked"}' in posted  # ordinary diagnostics survive
+    assert "z" * 401 not in posted and "…[cut]" in posted
+    assert posted.endswith("<!-- agent-runner -->")
+
+
+def test_inbox_caps_long_bodies(fake_gh):
+    assert fake_gh("comment", "42", "--body", "\n".join(["line"] * 3000)).returncode == 0
+    posted = fake_gh.calls()[0][-1]
+    assert len(posted) < 6200 and "the full text is in the VPS log" in posted
+
 def test_queue_bare_keys_are_an_error(tmp_path, q):
     state = tmp_path / "state"
     state.mkdir()

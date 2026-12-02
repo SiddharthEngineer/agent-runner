@@ -39,6 +39,31 @@ PROJECT_LABEL = "strelitzia"
 load_env = config.load_env
 
 
+# Inbox issues are public. Everything the runner posts goes through public_text: credential-shaped strings are redacted,
+# raw HTTP response bodies and HTML pages are dropped, and very long lines and bodies are cut, so a diagnostic tail can't
+# carry a secret or a page dump into a public issue.
+REDACTIONS = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), "[private key redacted]"),
+    (re.compile(r"\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}"
+                r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9_-]{20,})"), "[redacted]"),
+    (re.compile(r"(?i)\b(authorization:\s*(?:bearer|basic|token)\s+)\S+"), r"\1[redacted]"),
+    (re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|client[_-]?secret)(\s*[=:]\s*)(?![\s\[])[^\s,;&\"']+"), r"\1\2[redacted]"),
+    (re.compile(r"(?i)\b(machine\s+\S+\s+login\s+\S+\s+password\s+)\S+"), r"\1[redacted]"),
+    (re.compile(r"(://)[^/\s:@]+:[^/\s@]+@"), r"\1[redacted]@"),
+    (re.compile(r'(?i)\bbody:\s*".*'), "body: [response body omitted]"),
+    (re.compile(r"(?is)<!DOCTYPE html.*?(</html>|\Z)|<html\b.*?(</html>|\Z)"), "[HTML page omitted]"),
+]
+MAX_LINE, MAX_BODY = 400, 6000
+
+
+def public_text(text: str) -> str:
+    for pattern, repl in REDACTIONS:
+        text = pattern.sub(repl, text)
+    lines = [line if len(line) <= MAX_LINE else line[:MAX_LINE] + " …[cut]" for line in text.split("\n")]
+    text = "\n".join(lines)
+    return text if len(text) <= MAX_BODY else text[:MAX_BODY] + "\n…[cut; the full text is in the VPS log]"
+
+
 def by_agent(body: str) -> bool:
     return any(marker in body for marker in (MARKER, *LEGACY_MARKERS))
 
@@ -84,6 +109,7 @@ def push(title: str, url: str) -> None:
 def open_issue(title: str, body: str, label: str, project: str = PROJECT_LABEL) -> tuple[int, str]:
     for name in (label, project):
         gh("label", "create", name, "--repo", repo(), "--force")
+    title, body = public_text(title).replace("\n", " ")[:250], public_text(body)
     url = gh("issue", "create", "--repo", repo(), "--title", title, "--body", f"{body}\n\n{MARKER}",
              "--label", label, "--label", project)
     push(title, url)
@@ -115,7 +141,7 @@ def cmd_notify(args: argparse.Namespace) -> int:
 
 def cmd_comment(args: argparse.Namespace) -> int:
     """Comment on an inbox issue (and close it with --close), with a push."""
-    url = gh("issue", "comment", str(args.number), "--repo", repo(), "--body", f"{args.body}\n\n{MARKER}")
+    url = gh("issue", "comment", str(args.number), "--repo", repo(), "--body", f"{public_text(args.body)}\n\n{MARKER}")
     if args.close:
         gh("issue", "close", str(args.number), "--repo", repo())
     push(args.body.splitlines()[0][:120] if args.body else f"issue #{args.number}", url)
