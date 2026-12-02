@@ -260,7 +260,7 @@ def test_cost_line_from_the_last_result(tmp_path, capsys, monkeypatch):
                                       "--model", "claude-sonnet-5-5"])
     assert usage.main() == 0
     assert capsys.readouterr().out == ("cost a/b preprod claude-sonnet-5-5 turns=7 in=12 cache_read=3400 cache_write=560"
-                                       " out=78 usd=0.18\n")
+                                       " out=78 session=s total_usd=0.1849 usd=0.18\n")
 
 
 @pytest.mark.parametrize("text", [None, "no result here\n{\"session_id\": \"s\"}\n"])
@@ -284,6 +284,23 @@ def test_cost_after_skips_earlier_runs(tmp_path, capsys):
     assert capsys.readouterr().out == ""
     assert usage.cmd_cost([*args, "--after", "0"]) == 0
     assert "turns=7" in capsys.readouterr().out
+
+
+def test_resumed_session_costs_only_its_own_run(tmp_path, capsys, monkeypatch):
+    """`total_cost_usd` of a resumed session includes its earlier runs: usd= is the difference from runs.log's last line."""
+    monkeypatch.setenv("AGENT_RUNNER_STATE", str(tmp_path))
+    (tmp_path / "runs.log").write_text(
+        "2026-12-02T00:41:03Z cost a/b implement m turns=37 in=1 cache_read=2 cache_write=3 out=4"
+        " session=s total_usd=0.1000 usd=0.10\n"
+        "2026-12-02T00:50:50Z cost a/b review m turns=20 in=1 cache_read=2 cache_write=3 out=4 session=other"
+        " total_usd=5.0000 usd=5.00\n")
+    log = tmp_path / "run.log"
+    log.write_text(RESULT + "\n")
+    assert usage.cmd_cost([str(log), "--role", "implement", "--key", "a/b", "--model", "m"]) == 0
+    line = capsys.readouterr().out
+    assert line.endswith(" session=s total_usd=0.1849 usd=0.08\n")
+    stamped = "2026-12-02T00:59:02Z " + line
+    assert "$0.08" in usage.report([stamped], datetime(2026, 12, 1, tzinfo=timezone.utc))
 
 
 def test_cost_bad_args_exit_2():

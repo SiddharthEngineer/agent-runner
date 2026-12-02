@@ -572,7 +572,7 @@ def test_review_approve_with_preprod_waits_for_preprod(runner):
     assert "--permission-mode dontAsk" in claude
     assert runner.status(key) == "awaiting-preprod"
     costs = [line.split(" ", 1)[1] for line in runner.runs_log().splitlines() if " cost " in line]
-    assert costs == [f"cost {key} review claude-opus-5-5 turns=12 in=5 cache_read=900 cache_write=80 out=40 usd=1.23"]
+    assert costs == [f"cost {key} review claude-opus-5-5 turns=12 in=5 cache_read=900 cache_write=80 out=40 session=s1 total_usd=1.2340 usd=1.23"]
     assert not any(c.startswith("gh pr merge") for c in runner.calls())
     assert not (runner.state / "worktrees/engineerfamily/review-9").exists()
 
