@@ -206,6 +206,14 @@ limit_pause() {
     fi
 }
 
+# validator_settings <out>: the validator's settings from the base branch (origin/<base>), else the runner's default. Never
+# from the PR checkout: a PR could otherwise widen the permissions of the run that reviews it.
+validator_settings() {
+    git -C "$AGENT_REPO" show "$base_ref:agents/settings/validate.json" > "$1" 2>/dev/null \
+        && python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$1" 2>/dev/null \
+        || cp "$HERE/settings/validate.json" "$1"
+}
+
 # load_item: the item's repo, its config and the plan, all from origin/<base>. Blocks the item if any is missing or refused.
 load_item() {
     repo=${key%%/*}
@@ -461,8 +469,8 @@ preprod_stage() {
         say "$key: can't check out PR #$pr for the preprod check"
         return 0
     fi
-    vsettings=$pwt/agents/settings/validate.json
-    [ -f "$vsettings" ] || vsettings=$HERE/settings/validate.json
+    vsettings=$tmpd/validate.base.json
+    validator_settings "$vsettings"
     python3 -c 'import json, sys
 s = json.load(open(sys.argv[1])); s["permissions"]["allow"] += ["mcp__playwright", "Bash(curl:*)", "Bash(gh pr comment:*)"]
 json.dump(s, open(sys.argv[2], "w"))' "$vsettings" "$tmpd/settings.json"
@@ -595,8 +603,8 @@ review_stage() {
     rm -f "$rresult"
     git -C "$AGENT_REPO" fetch -q origin "pull/$pr/head" && git -C "$AGENT_REPO" worktree add -q --detach "$rwt" FETCH_HEAD \
         || { say "$key: can't check out PR #$pr for review"; return 0; }
-    vsettings=$rwt/agents/settings/validate.json
-    [ -f "$vsettings" ] || vsettings=$HERE/settings/validate.json
+    vsettings=$STATE/configs/$repo.validate.json
+    validator_settings "$vsettings"
     head=$(git -C "$rwt" rev-parse HEAD)
     since=$("${Q[@]}" get "$key" reviewed_sha 2>/dev/null)
     round=$(last_round)
