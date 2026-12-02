@@ -298,13 +298,20 @@ Unresolved: ${unresolved:-[]}" "$3"
 
 # merge_pr <pr>: green CI, then merge with the repo's method. 1 = CI red or timed out, 2 = no checks, 3 = merge failed,
 # 4 = conflicts with $BASE (files in $conflict_files). GitHub runs no CI on a conflicting PR, so that comes first: the base
-# is merged into the PR when it merges cleanly, and the CI wait is then on the new head.
+# is merged into the PR when it merges cleanly, and the CI wait is then on the new head. The head is read before the CI
+# wait and the merge is pinned to it (--match-head-commit): a push during or after the wait makes GitHub refuse the merge
+# (3) instead of merging a commit CI never passed. No readable head: 3 as well (fail closed).
 merge_pr() {
-    local checks rc
+    local checks rc head
     conflict_files=
     if [ "$(pr_mergeable "$1")" = CONFLICTING ]; then
         sync_base "$1"
         [ $? = 1 ] && return 4
+    fi
+    head=$(gh pr view "$1" --repo "$GH_REPO" --json headRefOid -q .headRefOid 2>/dev/null)
+    if ! [[ $head =~ ^[0-9a-f]{6,64}$ ]]; then
+        say "$key: can't read PR #$1's head commit, so it isn't merged"
+        return 3
     fi
     if ! checks=$(timeout 30m gh pr checks "$1" --repo "$GH_REPO" --watch --fail-fast 2>&1); then
         if [[ $checks == *"Resource not accessible"* ]]; then
@@ -320,7 +327,7 @@ merge_pr() {
             return 1
         fi
     fi
-    gh pr merge "$1" --repo "$GH_REPO" "--$MERGE" --delete-branch >/dev/null 2>&1 || return 3
+    gh pr merge "$1" --repo "$GH_REPO" "--$MERGE" --delete-branch --match-head-commit "$head" >/dev/null 2>&1 || return 3
 }
 # pr_mergeable <pr>: MERGEABLE, CONFLICTING or UNKNOWN. GitHub computes it lazily, so UNKNOWN is polled 6 times, 10 s apart.
 pr_mergeable() {

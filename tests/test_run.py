@@ -117,7 +117,7 @@ def runner(tmp_path):
                'elif [[ "$*" == "pr edit"*--body-file* ]]; then\n'
                '  cat "${@: -1}" >> "$STUB_LOG.body"\n'
                'elif [[ "$*" == "pr view"*headRefOid* ]]; then\n'
-               '  echo abc123\n'
+               '  echo "${STUB_HEAD-abc123}"\n'
                'elif [[ "$*" == "pr view"*state* ]]; then\n'
                '  echo "${STUB_PR_STATE:-OPEN}"\n'
                'elif [[ "$*" == "run list"* ]]; then\n'
@@ -278,11 +278,21 @@ def test_low_engineerfamily_merges_with_merge_commit(runner):
     runner.queue("add", "x", "--repo", "engineerfamily")
     runner()
     calls = runner.calls()
-    assert "gh pr merge 9 --repo o/engineerfamily --merge --delete-branch" in calls, calls
+    assert "gh pr merge 9 --repo o/engineerfamily --merge --delete-branch --match-head-commit abc123" in calls, calls
     [claude] = claude_calls(runner)
     assert "/implement agents/plans/x.md --unattended" in claude
     assert runner.status("engineerfamily/x") == "done"
     assert not (runner.state / "worktrees/engineerfamily/x").exists()
+
+
+def test_merge_without_a_readable_head_is_refused(runner):
+    """Fail closed: no head SHA to pin the merge to, no merge."""
+    runner.register("engineerfamily")
+    runner.queue("add", "x", "--repo", "engineerfamily")
+    runner(STUB_HEAD="")
+    assert not any(c.startswith("gh pr merge") for c in runner.calls())
+    assert "can't read PR #9's head commit" in runner.runs_log()
+    assert runner.status("engineerfamily/x") != "done"
 
 
 @pytest.mark.parametrize("env, why", [
@@ -385,7 +395,7 @@ def test_ci_falls_back_to_actions_runs(runner, env, why):
     runner(AGENT_RESOLVE="0", STUB_CHECKS="denied", **env)
     calls = runner.calls()
     assert "gh run list --repo o/agent-runner --commit abc123 --json databaseId -q .[].databaseId" in calls
-    merged = "gh pr merge 9 --repo o/agent-runner --squash --delete-branch" in calls
+    merged = "gh pr merge 9 --repo o/agent-runner --squash --delete-branch --match-head-commit abc123" in calls
     if why is None:
         assert merged and runner.status("agent-runner/x") == "done", runner.runs_log() + runner.out.stderr
         assert {"gh run watch 1 --repo o/agent-runner --exit-status", "gh run watch 2 --repo o/agent-runner --exit-status"} <= set(calls)
@@ -404,7 +414,7 @@ def test_conflicting_pr_whose_base_merges_cleanly_is_pushed_and_merged(runner, t
     assert "agent-runner/x: merged main into PR #9 (clean), CI re-runs" in runner.runs_log()
     origin = tmp_path / "agent-runner.git"
     assert runner.git("-C", origin, "merge-base", "--is-ancestor", "main", "agent/x") == ""  # main is in the PR now
-    assert "gh pr merge 9 --repo o/agent-runner --squash --delete-branch" in runner.calls()
+    assert "gh pr merge 9 --repo o/agent-runner --squash --delete-branch --match-head-commit abc123" in runner.calls()
     assert not any(c.startswith("inbox notify") and "merged PR #9" not in c for c in runner.calls())
     assert runner.queue("get", "agent-runner/x", "conflict").returncode == 1
     assert not (runner.state / "worktrees/agent-runner/sync-9").exists()
@@ -496,7 +506,7 @@ def test_strelitzia_rebases(runner):
     runner.register("strelitzia", base="trunk", merge="rebase")
     runner.queue("add", "strelitzia/x")
     runner()
-    assert "gh pr merge 9 --repo o/strelitzia --rebase --delete-branch" in runner.calls(), runner.runs_log() + runner.out.stderr
+    assert "gh pr merge 9 --repo o/strelitzia --rebase --delete-branch --match-head-commit abc123" in runner.calls(), runner.runs_log() + runner.out.stderr
 
 
 def test_review_tier_waits_for_the_validator(runner):
@@ -668,7 +678,7 @@ def test_preprod_prompt_finds_a_plan_moved_to_done(runner, tmp_path):
 def test_review_approve_without_preprod_merges(runner):
     key = awaiting_review(runner, name="agent-runner", merge="squash", deploy=None)
     runner(STUB_REVIEW=verdict("approve"))
-    assert "gh pr merge 9 --repo o/agent-runner --squash --delete-branch" in runner.calls()
+    assert "gh pr merge 9 --repo o/agent-runner --squash --delete-branch --match-head-commit abc123" in runner.calls()
     assert runner.status(key) == "done"
 
 
@@ -931,7 +941,7 @@ def test_preprod_approve_merges_releases_notifies(runner):
     key = on_preprod(runner)
     runner(STUB_PREPROD=preprod_verdict("approve", left=["2. check the email"]))
     calls = [c for c in runner.calls() if c.startswith(("gh pr merge", "preprod release", "inbox notify"))]
-    assert calls[0] == "gh pr merge 9 --repo o/engineerfamily --merge --delete-branch"
+    assert calls[0] == "gh pr merge 9 --repo o/engineerfamily --merge --delete-branch --match-head-commit abc123"
     assert calls[1] == "preprod release engineerfamily"
     assert calls[2].startswith("inbox notify") and "merged; 1 steps left for you" in calls[2] and "check the email" in calls[2]
     assert runner.status(key) == "done"
@@ -1029,7 +1039,7 @@ def test_resolver_fixed_on_a_low_item_merges(runner):
     assert "--model claude-opus-5-5" in resolver and "--max-turns 120" in resolver
     assert "--permission-mode auto --permission-prompts none" in resolver
     assert "Item: engineerfamily/x" in resolver and "Stopped at stage: implement" in resolver and "pull/9" in resolver
-    assert "gh pr merge 9 --repo o/engineerfamily --merge --delete-branch" in runner.calls()
+    assert "gh pr merge 9 --repo o/engineerfamily --merge --delete-branch --match-head-commit abc123" in runner.calls()
     [notice] = notices(runner)
     assert "merged PR #9" in notice
     log = runner.runs_log()
