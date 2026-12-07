@@ -33,11 +33,12 @@ Both repos use the same folder layout. The runner code lives in its own repo, `a
   service, built from `/srv/Strelitzia-preprod`. `make preprod-deploy` runs `up -d --build --remove-orphans` and so rebuilds
   Strelitzia too. Two PRs, one from each repo, therefore can't be on preprod at the same time: **the preprod lock has to be global.**
 - **engineerfamily** (`~/src/engineerfamily`, default branch `main`, merge commits, public):
-  - The repo has only `CLAUDE.md`, with no `agents/`, `.claude/` or PR CI. `.github/workflows/deploy.yml` is a dispatch-only deploy.
+  - The repo has only `CLAUDE.md`, with no `agents/`, `.claude/` or PR CI. `.github/workflows/deploy.yml` was a dispatch-only deploy
+    (removed 2026-12-05, engineerfamily#104: SSH is tailnet-only, so prod deploys now run on the VPS).
     `gh pr checks` with no checks never goes green, so the runner would never merge anything there.
   - Preprod: `make preprod-deploy ref=<sha|tag|origin/branch>` fetches all branches into `/srv/engineerfamily-preprod`, then
     recreates nginx (`--force-recreate --no-deps nginx`, because a reload keeps the old single-file bind mount).
-  - Prod: `make tag-prod` and `make deploy-prod` (GitHub workflow over SSH), plus `make strelitzia-deploy`. These are the user's
+  - Prod: `make tag-prod` and `make deploy-prod` (then a GitHub workflow over SSH; since 2026-12-05 `scripts/deploy-prod.sh` on the VPS), plus `make strelitzia-deploy`. These are the user's
     alone, every time.
   - Validation per `CLAUDE.md`: `docker compose --env-file … -f docker-compose.base.yml -f docker-compose.<env>.yml config -q`
     and `nginx -t` in `nginx:alpine` with the conf mounted. The confs use `set $upstream_x http://app:8000; proxy_pass $upstream_x;`,
