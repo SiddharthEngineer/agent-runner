@@ -57,7 +57,7 @@ clock → passes.
 `[ -n "${AGENT_INBOX_REPO:-}" ] && python3 "$HERE/qc.py" tick >> "$STATE/runs.log" 2>&1 || true`.
 In a dry run, log `dry run: would tick the QC loop` instead.
 **Validate:** the `tests/test_run.py` dry-run test sees the new log line → passes.
-**Status:** ✅ 2026-12-07 (this commit)
+**Status:** ✅ 2026-12-07 (725402d)
 
 ### Task 3: PC-side setup docs
 **Runs:** unattended
@@ -72,7 +72,7 @@ In a dry run, log `dry run: would tick the QC loop` instead.
 
 Also explain cost: each round starts fresh from the skill, the issue and the PRs, not from earlier chat history.
 **Validate:** `scripts/validate.sh` passes.
-**Status:** ❌
+**Status:** ✅ 2026-12-07 (this commit)
 
 ## Validation
 - `scripts/validate.sh` passes.
