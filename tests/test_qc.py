@@ -349,7 +349,8 @@ def test_tick_rounds_changes_then_approve(site, tmp_path, capsys):
     report(tmp_path, "approve")
     assert tick() == 0
     loop = status(capsys)
-    assert loop["closed"]["why"] == "v1.7.7 approved" and [h["verdict"] for h in loop["history"]] == ["changes", "approve"]
+    assert loop["closed"]["why"] == "v1.7.7 approved"
+    assert [h["verdict"] for h in loop["history"]] == ["changes", "approve"]
     [notice] = created(tmp_path, "agent-notice")
     assert "make prod-release v=v1.7.7" in arg(notice, "--body")
     assert tick() == 0 and len(made(site)) == 4  # closed: nothing more
@@ -447,7 +448,8 @@ def test_newer_child_tag_starts_a_round(site, tmp_path, monkeypatch, capsys):
     (tmp_path / "tags" / "strelitzia").write_text("v1.2.12\nv1.2.13\n")
     assert tick() == 0
     loop = status(capsys)
-    assert loop["round"] == 2 and loop["batch"]["tag"] == "v1.7.6" and loop["batch"]["children"] == {"strelitzia": "v1.2.13"}
+    assert loop["round"] == 2 and loop["batch"]["tag"] == "v1.7.6"
+    assert loop["batch"]["children"] == {"strelitzia": "v1.2.13"}
     assert "strelitzia: Fix the join page (#12)" in arg(created(tmp_path, "qc-ready")[-1], "--body")
 
 

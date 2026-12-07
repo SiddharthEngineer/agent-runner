@@ -429,8 +429,8 @@ def read_report(comments: list) -> tuple[str, str]:
 def finish(loop: dict, batch: dict, verdict: str, findings: str) -> None:
     """Record the torn-down batch's verdict, then close the loop with one notice, or wait for the next tag."""
     loop = open_loop()
-    loop["history"].append({"round": batch["round"], "tag": batch["tag"], "verdict": verdict, "issue": batch["issue"],
-                            "children": batch.get("children") or {}, "findings": findings, "at": iso(now())})
+    loop["history"].append({"round": batch["round"], "tag": batch["tag"], "verdict": verdict,
+                            "issue": batch.get("issue"), "children": batch.get("children") or {}, "findings": findings, "at": iso(now())})
     tag, link = batch["tag"], f"\n\nQC issue: {batch['issue']}" if batch.get("issue") else ""
     if verdict == "approve":
         why, title = f"{tag} approved", f"{tag} approved by browser QC"
@@ -487,7 +487,7 @@ def tick_batch(loop: dict, batch: dict) -> int:
 
 
 def tick_next(loop: dict) -> int:
-    """Stage the newest tag if it (or a child's newest tag) is newer than the last tested batch and nothing is in flight."""
+    """Stage the newest tag if it (or a child's) is newer than the last tested batch and nothing is in flight."""
     if loop["round"] >= loop["rounds"]:
         return 0
     name = loop["repo"]
