@@ -191,6 +191,24 @@ def test_stage_refuses_bad_or_unknown_tags(site):
     assert calls(site) == []
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_seed_output_reaches_no_log(site, tmp_path, capsys, fail):
+    """make echoes the expanded member and the seed script can print it: neither stream may reach a log."""
+    member = "synthetic.member@example.invalid"
+    (tmp_path / "home" / ".config" / "agent-runner" / "repos" / "engineerfamily.env").write_text(
+        f"AGENT_REPO={tmp_path / 'engineerfamily'}\nQC_SEED_MEMBER={member}\n")
+    seed = "echo seed member={member}; echo seed member={member} >&2" + ("; exit 3" if fail else "")
+    old = TOML.split("seed = ", 1)[1].splitlines()[0]
+    (tmp_path / "runner.toml").write_text(TOML.replace(old, f'"{seed}"'))
+    assert qc.main(["stage", "v1.7.6"]) == (1 if fail else 0)
+    out = capsys.readouterr()
+    logs = [tmp_path / "state" / "runs.log", tmp_path / "state" / "qc" / "stage.log"]
+    for text in [out.out, out.err, *(f.read_text() for f in logs if f.exists())]:
+        assert member not in text and "seed member" not in text
+    if fail:
+        assert "failed at seed: exit non-zero (seed output is discarded)" in logs[0].read_text()
+
+
 def test_stage_needs_seed_member(site, tmp_path):
     (tmp_path / "home" / ".config" / "agent-runner" / "repos" / "engineerfamily.env").write_text(
         f"AGENT_REPO={tmp_path / 'engineerfamily'}\n")

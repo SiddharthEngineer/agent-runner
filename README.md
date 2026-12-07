@@ -264,8 +264,9 @@ seed and the `[preprod]` health checks, and records each `/srv/<name>-preprod` `
 the tested commits. Each batch expires `ttl_minutes` after staging and is then torn down (by `qc tick`).
 Staging only ever runs `preprod-deploy` and `preprod-down`. It takes `browser-qc.lock` without waiting: while the
 interactive helper runs, `stage` exits 4. The helper refuses to start while the loop has a batch staged. State is
-`~/.local/state/agent-runner/qc/loop.json` (0600). Each change adds a `qc:` line to `runs.log`. Deploy and seed output
-goes to `qc/stage.log`.
+`~/.local/state/agent-runner/qc/loop.json` (0600). Each change adds a `qc:` line to `runs.log`. Deploy output goes to
+`qc/stage.log`. Seed output (stdout and stderr) is discarded, because `make` echoes the expanded member and the seed
+script can print it; a failed seed logs only `failed at seed: exit non-zero (seed output is discarded)`.
 
 **Rounds.** Each runner tick calls `qc tick`, which takes at most one step, so each one shows in `runs.log`:
 1. A staged batch whose `qc-ready` issue is closed: read the last `## Browser QC:` comment by a trusted inbox author

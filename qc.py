@@ -105,7 +105,7 @@ def log(msg: str) -> None:
 
 
 def stage_log() -> Path:
-    """Deploy and seed output (docker build logs, and the seed member) goes here, not to runs.log."""
+    """Deploy output (docker build logs) goes here, not to runs.log. Seed output goes nowhere (run_step)."""
     path = qc_dir() / "stage.log"
     os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
     return path
@@ -163,7 +163,13 @@ class StepFailed(Exception):
     pass
 
 
-def run_step(cmd: list[str]) -> None:
+def run_step(cmd: list[str], discard: bool = False) -> None:
+    """Run one staging step. With <discard>, its output reaches no log: the seed's make echoes the member and its
+    script can print it, and addresses and local env values never go in a log. Its failure stays generic."""
+    if discard:
+        if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            raise StepFailed("exit non-zero (seed output is discarded)")
+        return
     with stage_log().open("a") as out:
         if subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT).returncode != 0:
             raise StepFailed(f"exit non-zero (see {stage_log()})")
@@ -230,7 +236,7 @@ def cmd_stage(tag: str) -> int:
             make(path, "preprod-deploy", f"ref={tag}")  # children float at their newest tags (plan Decision 2)
             if seed:
                 step = "seed"
-                run_step(["bash", "-c", seed])
+                run_step(["bash", "-c", seed], discard=True)
             step = "health"
             health(cfg, env)
             step = "commits"
@@ -430,7 +436,8 @@ def finish(loop: dict, batch: dict, verdict: str, findings: str) -> None:
     """Record the torn-down batch's verdict, then close the loop with one notice, or wait for the next tag."""
     loop = open_loop()
     loop["history"].append({"round": batch["round"], "tag": batch["tag"], "verdict": verdict,
-                            "issue": batch.get("issue"), "children": batch.get("children") or {}, "findings": findings, "at": iso(now())})
+                            "issue": batch.get("issue"), "children": batch.get("children") or {},
+                            "findings": findings, "at": iso(now())})
     tag, link = batch["tag"], f"\n\nQC issue: {batch['issue']}" if batch.get("issue") else ""
     if verdict == "approve":
         why, title = f"{tag} approved", f"{tag} approved by browser QC"

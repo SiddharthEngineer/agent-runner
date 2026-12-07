@@ -100,3 +100,5 @@ Also explain cost: each round starts fresh from the skill, the issue and the PRs
 - Children are the `repo = "Owner/Name"` entries of `components.toml`, as runner repo names (`Name` lower-cased). A child
   without a registered clone still counts for "in flight" but has no newest tag.
 - An expired batch closes the loop (Goal: the loop ends on expiry); the owner opens a new one.
+- User `/fix` (2026-12-07): seed stdout and stderr are discarded (part 1 sent them to `qc/stage.log`, where `make`
+  echoed the member); a failed seed logs only a generic line. `test_seed_output_reaches_no_log` guards it.
