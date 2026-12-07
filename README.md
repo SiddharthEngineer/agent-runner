@@ -297,6 +297,11 @@ Claude, it's a scheduled task in the desktop app. The agent posts its report on 
 plans with `**Queue:** yes`; the runner does the rest. The browser profile stays signed in to preprod as the dev test
 account, plus a second test account for join flows. The agent never gets VPS access.
 
+Once the VPS runs a release with `browser-jobs`, the scheduled task claims the batch instead of watching the issue:
+`scripts\browser-worker.cmd claim --worker <id>` gives a lease and the exact batch, the agent runs the skill in the
+desktop app's built-in browser, and `browser-worker submit --lease … --result-file …` posts the report and closes the
+issue from the VPS. Only one desktop can hold a batch's lease ([PORTABLE-RUNNER](agents/PORTABLE-RUNNER.md#browser-worker)).
+
 Cost: each round starts fresh from the skill, the issue and its PRs, not from earlier chat history, so a round costs
 about what one QC pass does (a report is ~2k tokens; a carried chat history would be 100k+).
 

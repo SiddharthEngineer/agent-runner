@@ -109,3 +109,30 @@ def test_rehearsal_runner_is_used_for_claims(monkeypatch, tmp_path):
         assert exc.code == 2
     else:
         raise AssertionError("unsafe runner path accepted")
+
+
+
+
+def test_interactive_claim_then_submit(monkeypatch, tmp_path, capsys):
+    """The desktop app's built-in browser session claims, does QC itself, then submits."""
+    batch = {"tag": "v1.2.3", "commits": {"site": "abc"}, "issue": "https://example.com/issues/1"}
+    replies = iter([{"lease": "ab12" * 6, "batch": batch}, {"accepted": True}])
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, json.dumps(next(replies)), "")
+
+    monkeypatch.setattr(browser_worker.subprocess, "run", run)
+    assert browser_worker.main(["claim", "--worker", "desktop-app"]) == 0
+    assert json.loads(capsys.readouterr().out)["batch"] == batch
+    assert calls[0][0][-1].endswith("claim --worker desktop-app --ttl-seconds 3600")
+    result = tmp_path / "result.json"
+    result.write_text(json.dumps({"verdict": "blocked", "report": "## Browser QC: v1.2.3\n**Verdict:** blocked"}))
+    assert browser_worker.main(["submit", "--worker", "desktop-app", "--lease", "ab12" * 6,
+                               "--result-file", str(result)]) == 0
+    assert calls[1][0][-1].endswith("submit --worker desktop-app --lease " + "ab12" * 6)
+    result.write_text(json.dumps({"verdict": "approved", "report": "x"}))
+    assert browser_worker.main(["submit", "--worker", "desktop-app", "--lease", "ab12" * 6,
+                               "--result-file", str(result)]) == 1
+    assert len(calls) == 2

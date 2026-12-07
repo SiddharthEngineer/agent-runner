@@ -40,23 +40,38 @@ and `stop` through the same entry point; `status --remote` also prints the
 VPS tick unit, installed runner, QC batch and browser claim. The coordinator
 dispatches every 300 seconds by default (`--interval`), the cron cadence.
 Its state directory is `~/.local/state/agent-runner-desktop`
-(`AGENT_RUNNER_DESKTOP_STATE`). A `browser-command.json` there enables the
-browser worker without passing `--browser-command-file`. A rehearsal can
-point the dispatch at a temporary VPS checkout and its own unit with
-`--remote-runner /abs/path/agent-runner --unit agent-runner-<name>`. With
-`--browser-command-file PATH`, the desktop starts a worker that passes the
-exact batch as JSON on stdin to the local adapter. Configure PATH as a JSON
-array of arguments. The adapter returns a JSON object with `verdict` and
-`report`. For a changes verdict it must publish the approved fix plans before
-returning the report. Test the adapter in the signed-in desktop session before
-enabling the worker.
+(`AGENT_RUNNER_DESKTOP_STATE`). A rehearsal can point the dispatch at a
+temporary VPS checkout and its own unit with
+`--remote-runner /abs/path/agent-runner --unit agent-runner-<name>`.
 
-The included Claude Code adapter is `browser_adapter.py`. Set the command file
-to invoke it with `--workspace`, `--mcp-config`, and `--role-settings` using
-absolute paths. The MCP configuration selects a local browser with an isolated
-test profile. Role settings supply browser permissions and, when enabled,
-permission to publish small QC fix plans to the opted-in repo. Keep both files
-outside Git. The existing VPS implementation tick still runs Claude Code.
+### Browser worker
+
+Browser QC with Claude runs in the Claude desktop app's built-in browser. The
+three QC Google accounts are signed in there, and a headless `claude -p` cannot
+reach it. A desktop-app scheduled task (every 15 minutes) is the worker:
+
+1. `browser_worker.py claim --worker <id>` (`scripts\browser-worker.cmd` on
+   Windows) prints `null`, or `{lease, batch}` for the staged batch. The lease
+   lasts `--ttl-seconds` (default 3600), never past the batch's expiry.
+2. The session runs [engineerfamily-browser-qc](../skills/engineerfamily-browser-qc/SKILL.md)
+   on exactly that batch in its own built-in browser tab. For `changes` it
+   pushes the fix plans first. It never posts on or closes the issue itself.
+3. It writes `{"verdict", "report"}` to a file and runs `browser_worker.py
+   submit --worker <id> --lease <lease> --result-file <file>`. The VPS posts the
+   report once as a trusted identity and closes the issue; a retry is a no-op.
+
+If the browser, an account or a fixture is unavailable, the verdict is
+`blocked`, never `approve`. A claim that is never submitted expires and the
+batch can be claimed again; a batch nobody submits is torn down at expiry.
+
+Codex can use the same claim and submit steps from `codex exec` with its own
+in-app browser. For a headless adapter instead, `coordinator start
+--browser-command-file PATH` (or a `browser-command.json` in the state
+directory) runs `browser_worker.py tick`: it passes the batch as JSON on stdin
+to the JSON argv in PATH and expects `{verdict, report}` back.
+`browser_adapter.py` is such an adapter for `claude -p` with an explicit MCP
+browser config. It is not the default, because that browser has no signed-in
+QC accounts.
 
 Before the live pilot, verify the installed VPS release supports
 `browser-jobs` and the service identity is trusted to post QC reports. The VPS
