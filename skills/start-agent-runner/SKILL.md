@@ -1,0 +1,12 @@
+---
+name: start-agent-runner
+description: Start the configured Agent Runner coordinator when the owner asks, including from a phone-connected Claude Code or Codex session, and verify its status.
+---
+
+# Start Agent Runner
+
+Run on the owner-selected coordinator host. The Engineer Family default is the Windows PC with SSH access to `vps`. Confirm the host before starting. A phone-connected chat executes on the host it is connected to.
+
+Use the coordinator command from the installed or approved checkout and pass the configured VPS SSH alias. On Windows, run `scripts\coordinator.cmd start` from the runner checkout (it resolves `uv` and Python 3.12). On hosts with the runner CLI, use `agent-runner coordinator start --ssh-host vps`. The browser worker starts too when the host has a `browser-command.json` in the coordinator state directory. Verify with `coordinator status --remote`, which adds the VPS tick unit, installed runner version, QC batch and browser claim. `coordinator stop` stops dispatch and lets a claimed browser job finish; it never stops a running VPS job.
+
+Report the coordinator host, observed process status, and browser readiness only if the runner or browser worker reported it. If this checkout does not implement the coordinator command, or the desktop session or SSH connection is unavailable, report the blocker. A deployment or a VPS fallback requires a separate request.

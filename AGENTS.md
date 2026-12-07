@@ -27,6 +27,8 @@ Planning happens in an interactive session. `run.sh` uses Claude for implementat
 | `health.py` | VPS health: `check` (disk, memory, swap, load) and `clean` (fixed routine/pressure rules, root-guarded), `tick` (alerts, diagnosis, idle Claude sessions on memory notices), `gate`, `sessions` |
 | `settings/` | Headless Claude settings per role: `health-diagnose.json` (read-only diagnosis), `validate.json` (validator default) |
 | `prompts/` | Prompts for headless runs: `health-diagnose.md`, `review-pr.md` (validator, first review), `rereview-pr.md` (validator, re-review after a fix round), `preprod-check.md` (validator, preprod stage), `resolve.md` (resolver, one fix try before a block) |
+| `coordinator.py`, `browser_worker.py`, `browser_adapter.py` | Desktop side of portable dispatch: VPS ticks as a transient systemd user unit, one browser job per staged batch ([PORTABLE-RUNNER](agents/PORTABLE-RUNNER.md)) |
+| `browser_jobs.py` | VPS side: browser claims, leases and idempotent QC report submission |
 | `qc.py` | Browser-QC loop: `open`/`close` (the owner's), `status`, `stage <tag>`/`teardown` a release batch on preprod, `tick` (rounds and the `qc-ready` handoff) (`$STATE/qc/loop.json`, `browser-qc.lock`, `[qc]` in the site's runner.toml) |
 | `versions.py` | Repos with `[release]`: `sync` gives each merged PR the next patch tag and keeps a `vX.Y` pre-release; `promote` (the user's, on prod deploy) makes it full; `status` |
 | `prcomments.py` | `scan` (every tick): a `/fix <change>` comment by the user on a runner PR re-queues it as a user fix round (no round, no attempt) |

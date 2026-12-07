@@ -1370,3 +1370,24 @@ def test_dry_run_syncs_without_editing(runner):
     awaiting_review(runner)
     runner(AGENT_DRY_RUN="1")
     assert not any(c.startswith("gh pr edit") for c in runner.calls())
+
+
+def test_desktop_dispatch_owner_leaves_the_vps_timer_only_expiry(runner):
+    runner.register("engineerfamily")
+    runner.queue("add", "x", "--repo", "engineerfamily")
+    out = runner(AGENT_RUNNER_DISPATCH="desktop")
+    assert out.returncode == 0
+    # The fixture's inbox.py stub logs when qc.py imports it, so this is the one `qc.py expire` run.
+    assert runner.calls() == ["inbox expire"]
+    assert runner.status("engineerfamily/x") == "queued"
+
+
+def test_desktop_tick_is_refused_while_the_vps_dispatches(runner):
+    out = runner(AGENT_RUNNER_SOURCE="desktop")
+    assert out.returncode == 1
+    assert "desktop dispatch refused: VPS dispatch still selected" in runner.runs_log()
+
+
+def test_desktop_tick_runs_the_normal_tick_when_the_desktop_dispatches(runner):
+    runner(AGENT_RUNNER_SOURCE="desktop", AGENT_RUNNER_DISPATCH="desktop", AGENT_DRY_RUN="1")
+    assert "dry run: nothing due" in runner.runs_log()
