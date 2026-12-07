@@ -48,7 +48,7 @@ expiry and the skill path. It contains no addresses.
 `blocked` from staging (a held lock or a failed health check) notifies once and retries next tick without using a round.
 **Validate:** `pytest tests/test_qc.py -q` covers every branch above, with `gh`, `git` and `make` stubbed and a fake
 clock → passes.
-**Status:** ❌
+**Status:** ✅ 2026-12-07 (0a4d9c5)
 
 ### Task 2: wire it into the tick
 **Runs:** unattended

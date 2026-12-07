@@ -7,6 +7,7 @@ Usage:
   qc.py status [--json]              the loop, its staged batch and its history
   qc.py stage <tag>                  stage release batch <tag> on preprod (the runner's)
   qc.py teardown [--why TEXT]        take the staged batch off preprod (the runner's)
+  qc.py tick                         move an open loop on by at most one step (run.sh, every tick; plan qc-loop-2-rounds)
 
 State is `$AGENT_RUNNER_STATE/qc/loop.json` (0600). Each change gets a `qc:` line in runs.log. Staging only ever runs the
 site's `preprod-deploy` and `preprod-down` (plan qc-loop-1-stage), in the site's dev clone (AGENT_REPO in
@@ -28,12 +29,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config  # noqa: E402
+import inbox  # noqa: E402
+import versions  # noqa: E402
 
 MAX_ROUNDS = 5
 LOCKED = 4
@@ -133,11 +137,16 @@ def git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
 
 
+def fetched_head(name: str, path: Path) -> str:
+    """Fetch the clone (tags too) and return its origin/<base> (as versions.open_repo)."""
+    git(path, "fetch", "-q", "--tags", "origin")
+    return git(path, "rev-parse", "--abbrev-ref", "origin/HEAD").stdout.strip() \
+        or f"origin/{config.repo_env(name).get('AGENT_BASE') or 'main'}"
+
+
 def site_config(name: str, path: Path) -> config.RunnerConfig:
     """The site's runner.toml from origin/<base> (as versions.open_repo), through config.py's prod guard."""
-    git(path, "fetch", "-q", "--tags", "origin")
-    head = git(path, "rev-parse", "--abbrev-ref", "origin/HEAD").stdout.strip() \
-        or f"origin/{config.repo_env(name).get('AGENT_BASE') or 'main'}"
+    head = fetched_head(name, path)
     text = git(path, "show", f"{head}:agents/runner.toml")
     if text.returncode != 0:
         raise Fail(f"{name}: no agents/runner.toml on {head}")
@@ -292,6 +301,253 @@ def cmd_close(why: str | None) -> int:
     return 0
 
 
+# --- tick: the loop's rounds (plan qc-loop-2-rounds) ---
+
+IN_FLIGHT = ("queued", "running", "awaiting-review")
+SKILL = "skills/engineerfamily-browser-qc/SKILL.md in SiddharthEngineer/agent-runner"
+REPORT = "## Browser QC:"
+VERDICT_RE = re.compile(r"\*\*Verdict:\*\*\s*`?(approve|changes|blocked)\b", re.I)
+PR_RE = re.compile(r"#\d+")
+MAX_FINDINGS = 1500
+
+
+def parse_iso(text: str) -> datetime:
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def remote_tags(path: Path) -> list[str]:
+    """The vX.Y.Z tags on the clone's origin, oldest version first."""
+    out = git(path, "ls-remote", "--tags", "--refs", "origin", "v*")
+    if out.returncode != 0:
+        raise Fail(f"git ls-remote failed in {path}")
+    return versions.tag_sort([line.rpartition("refs/tags/")[2] for line in out.stdout.splitlines()])
+
+
+def child_names(path: Path, head: str) -> list[str]:
+    """The runner repo names of the site's components (`repo = "Owner/Name"` in components.toml, lower-cased)."""
+    text = git(path, "show", f"{head}:components.toml")
+    if text.returncode != 0:
+        return []
+    try:
+        data = tomllib.loads(text.stdout)
+    except tomllib.TOMLDecodeError:
+        log(f"components.toml on {head} doesn't parse; children are left out")
+        return []
+    return sorted({str(t["repo"]).rpartition("/")[2].lower() for t in data.values()
+                   if isinstance(t, dict) and t.get("repo")})
+
+
+def child_clone(name: str) -> Path | None:
+    path = config.repo_env(name).get("AGENT_REPO") if config.NAME_RE.match(name) else None
+    return Path(path) if path and Path(path).is_dir() else None
+
+
+def in_flight(repos: set[str]) -> list[str]:
+    """Queue items of <repos> still being built or reviewed. Read directly: buildqueue fixes its state dir on import."""
+    path = config.state_dir() / "queue.json"
+    items = json.loads(path.read_text()).get("items", {}) if path.is_file() else {}
+    return sorted(key for key, it in items.items()
+                  if (it.get("repo") or "").lower() in repos and it.get("status") in IN_FLIGHT)
+
+
+def newer(tag: str | None, old: str | None) -> bool:
+    return bool(tag) and (old is None or versions.version(tag) > versions.version(old))
+
+
+def merged(path: Path, since: str | None, tag: str) -> list[str]:
+    """PR subjects on the first-parent line up to <tag> since <since> (merge and squash merges both name `#N`)."""
+    rng = [f"{since}..{tag}"] if since else ["-n", "20", tag]
+    out = git(path, "log", "--first-parent", "--format=%s", *rng)
+    return [line for line in out.stdout.splitlines() if PR_RE.search(line)] if out.returncode == 0 else []
+
+
+def notify(loop: dict, title: str, body: str) -> None:
+    """An agent-notice issue labelled with the site. A failed notice is logged; it never fails the tick."""
+    try:
+        _, url = inbox.open_issue(f"[qc {loop['repo']}] {title}", body, "agent-notice", loop["repo"])
+        log(f"notice: {title} ({url})")
+    except (subprocess.CalledProcessError, OSError) as exc:
+        log(f"notice failed ({title}): {exc}")
+
+
+def issue_number(url: str) -> str:
+    return url.rstrip("/").rsplit("/", 1)[1]
+
+
+def ready_body(loop: dict, batch: dict) -> str:
+    kids = batch.get("children") or {}
+    lines = [f"Browser QC for **{loop['repo']} {batch['tag']}**, round {batch['round']} of {loop['rounds']}.", "",
+             "**Commits on preprod:**", *(f"- {n} `{sha}`" for n, sha in batch.get("commits", {}).items())]
+    if kids:
+        lines += ["", "**Children (newest tags):** " + ", ".join(f"{n} {t}" for n, t in kids.items())]
+    lines += ["", "**PRs merged since the last tested tag:**"]
+    prs = batch.get("prs") or {}
+    lines += [f"- {n}: {s}" for n, subjects in prs.items() for s in subjects] or ["- none found"]
+    lines += ["", f"**Expires:** {batch['expires']}; the runner tears preprod down then.", "",
+              f"Run {SKILL} in loop mode. Post the `{REPORT} {batch['tag']} (round {batch['round']} of "
+              f"{loop['rounds']})` report here, then close this issue. Push fix plans with `**Queue:** yes`."]
+    return "\n".join(lines)
+
+
+def open_ready(loop: dict, batch: dict) -> int:
+    try:
+        _, url = inbox.open_issue(f"[qc {loop['repo']}] {batch['tag']}: round {batch['round']} of {loop['rounds']}",
+                                  ready_body(loop, batch), "qc-ready", loop["repo"])
+    except (subprocess.CalledProcessError, OSError) as exc:
+        log(f"opening the qc-ready issue for {batch['tag']} failed ({exc}); the next tick tries again")
+        return 1
+    loop = open_loop()
+    loop["batch"]["issue"] = url
+    save(loop)
+    log(f"round {batch['round']} of {loop['rounds']}: {batch['tag']} is ready for browser QC: {url}")
+    return 0
+
+
+def read_report(comments: list) -> tuple[str, str]:
+    """(verdict, findings) from the last trusted `## Browser QC:` comment; no report is `blocked`."""
+    replies, _ = inbox.answer_comments(comments, inbox.trusted_authors())
+    reports = [body for body in replies if body.lstrip().startswith(REPORT)]
+    if not reports:
+        return "blocked", "No `## Browser QC:` report by a trusted author on the issue."
+    report = reports[-1]
+    m = VERDICT_RE.search(report)
+    found, keep = [], False
+    for line in report.splitlines():
+        if line.startswith("**Findings:**"):
+            keep = True
+            line = line[len("**Findings:**"):]
+        elif keep and line.startswith("**"):
+            break
+        if keep and line.strip():
+            found.append(line.strip())
+    findings = "\n".join(found)
+    if len(findings) > MAX_FINDINGS:
+        findings = findings[:MAX_FINDINGS] + " …[cut; see the issue]"
+    return (m[1].lower() if m else "blocked"), findings
+
+
+def finish(loop: dict, batch: dict, verdict: str, findings: str) -> None:
+    """Record the torn-down batch's verdict, then close the loop with one notice, or wait for the next tag."""
+    loop = open_loop()
+    loop["history"].append({"round": batch["round"], "tag": batch["tag"], "verdict": verdict, "issue": batch["issue"],
+                            "children": batch.get("children") or {}, "findings": findings, "at": iso(now())})
+    tag, link = batch["tag"], f"\n\nQC issue: {batch['issue']}" if batch.get("issue") else ""
+    if verdict == "approve":
+        why, title = f"{tag} approved", f"{tag} approved by browser QC"
+        body = (f"{tag} approved by browser QC; release with `make prod-release v={tag}` after its go-live steps."
+                + link)
+    elif verdict == "expired":
+        why, title = f"{tag} expired", f"{tag}: browser QC expired"
+        body = (f"Nobody closed the qc-ready issue for {tag} before {batch['expires']}, so preprod is down and the "
+                f"loop is closed. Open a new one with `agent-runner qc open --repo {loop['repo']}`." + link)
+    elif batch["round"] >= loop["rounds"]:
+        why, title = f"last round: {tag} {verdict}", f"{tag}: {verdict} after the last round"
+        body = (f"Round {batch['round']} of {loop['rounds']} ended with `{verdict}`, so the loop is closed.\n\n"
+                f"**Open findings:**\n{findings or 'none listed'}" + link)
+    else:
+        save(loop)
+        log(f"round {batch['round']}: {tag} {verdict}; waiting for a newer tag")
+        return
+    loop["closed"] = {"at": iso(now()), "why": why}
+    save(loop)
+    log(f"closed the {loop['repo']} loop: {why}")
+    notify(loop, title, body)
+
+
+def tick_batch(loop: dict, batch: dict) -> int:
+    batch.setdefault("round", loop["round"])  # a batch staged by hand with `qc stage`
+    state, comments = "OPEN", []
+    if batch.get("issue"):
+        try:
+            data = json.loads(inbox.gh("issue", "view", issue_number(batch["issue"]), "--repo", inbox.repo(),
+                                       "--json", "state,comments"))
+            state, comments = data.get("state", "OPEN"), data.get("comments") or []
+        except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+            log(f"reading {batch['issue']} failed: {exc}")
+    tag = batch["tag"]
+    if state == "CLOSED":
+        verdict, findings = read_report(comments)
+        cmd_teardown(f"browser QC verdict {verdict}")
+        finish(loop, batch, verdict, findings)
+        return 0
+    if now() >= parse_iso(batch["expires"]):
+        cmd_teardown(f"{tag} expired")
+        if batch.get("issue"):
+            try:
+                inbox.gh("issue", "comment", issue_number(batch["issue"]), "--repo", inbox.repo(), "--body",
+                         f"{tag} expired at {batch['expires']}; preprod is down.\n\n{inbox.MARKER}")
+                inbox.gh("issue", "close", issue_number(batch["issue"]), "--repo", inbox.repo())
+            except (subprocess.CalledProcessError, OSError) as exc:
+                log(f"closing {batch['issue']} failed: {exc}")
+        finish(loop, batch, "expired", "")
+        return 0
+    if not batch.get("issue"):
+        return open_ready(loop, batch)  # staged, but opening its issue failed last tick
+    return 0
+
+
+def tick_next(loop: dict) -> int:
+    """Stage the newest tag if it (or a child's newest tag) is newer than the last tested batch and nothing is in flight."""
+    if loop["round"] >= loop["rounds"]:
+        return 0
+    name = loop["repo"]
+    path = site_dir(name)
+    head = fetched_head(name, path)
+    kids = child_names(path, head)
+    busy = in_flight({name.lower(), *kids})
+    if busy:
+        return 0
+    site_tags = remote_tags(path)
+    if not site_tags:
+        return 0
+    tag = site_tags[-1]
+    clones = {k: c for k in kids if (c := child_clone(k)) is not None}
+    child_tags = {}
+    for k, clone in clones.items():
+        git(clone, "fetch", "-q", "--tags", "origin")
+        found = remote_tags(clone)
+        if found:
+            child_tags[k] = found[-1]
+    last = loop["history"][-1] if loop["history"] else None
+    old_kids = (last or {}).get("children") or {}
+    if last and not newer(tag, last["tag"]) and not any(old_kids.get(k) and newer(t, old_kids[k])
+                                                        for k, t in child_tags.items()):
+        return 0
+    try:
+        cmd_stage(tag)
+    except Fail as exc:
+        loop = open_loop()
+        if loop.get("stage_failed") != tag:
+            loop["stage_failed"] = tag
+            save(loop)
+            notify(loop, f"staging {tag} failed",
+                   f"Staging {tag} on preprod for browser QC failed: {exc}. The runner tries again every tick, and "
+                   "no round is used until it stages (see runs.log and qc/stage.log on the VPS).")
+        log(f"staging {tag} blocked ({exc}); trying again next tick")
+        return exc.code
+    prev = [t for t in site_tags if versions.version(t) < versions.version(tag)]
+    prs = {name: merged(path, last["tag"] if last else (prev[-1] if prev else None), tag)}
+    for k, t in child_tags.items():
+        since = old_kids.get(k)
+        if since != t:
+            prs[k] = merged(clones[k], since, t)
+    loop = open_loop()
+    loop.pop("stage_failed", None)
+    loop["round"] += 1
+    loop["batch"].update(round=loop["round"], children=child_tags, prs=prs)
+    save(loop)
+    return open_ready(loop, loop["batch"])
+
+
+def cmd_tick() -> int:
+    """At most one step: expire or read back the staged batch, or stage the next one (plan qc-loop-2-rounds)."""
+    loop = load()
+    if loop is None or loop.get("closed"):
+        return 0
+    batch = loop.get("batch")
+    return tick_batch(loop, batch) if batch else tick_next(loop)
+
+
 def cmd_status(as_json: bool) -> int:
     loop = load()
     if as_json:
@@ -330,6 +586,7 @@ def main(argv: list[str]) -> int:
     st.add_argument("tag")
     t = sub.add_parser("teardown")
     t.add_argument("--why")
+    sub.add_parser("tick")
     args = p.parse_args(argv)
     try:
         if args.cmd == "open":
@@ -340,6 +597,8 @@ def main(argv: list[str]) -> int:
             return cmd_status(args.json)
         if args.cmd == "stage":
             return cmd_stage(args.tag)
+        if args.cmd == "tick":
+            return cmd_tick()
         return cmd_teardown(args.why)
     except Fail as exc:
         print(f"qc: {exc}", file=sys.stderr)
