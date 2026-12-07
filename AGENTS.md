@@ -1,8 +1,12 @@
 # AGENTS.md (auto-loaded every session; keep it short)
 
-agent-runner: the unattended build runner and VPS upkeep for SiddharthEngineer's repos (Strelitzia, engineerfamily).
+agent-runner: the unattended build runner and VPS upkeep for SiddharthEngineer's Engineer Family site repos.
 One copy is installed on the VPS (`~/.local/share/agent-runner/current`) and cron runs it. This repo's issues are also
 the agent inbox: questions and notices that agents send the user (`inbox.py`, labels `agent-question`/`agent-notice`).
+
+## Engine selection
+
+Planning happens in an interactive session. `run.sh` uses Claude for implementation, PR review and resolution. A plan from Codex still follows that path. The intended cross-provider workflow pairs the planner with QC and uses the other provider for implementation. Coordinate that split explicitly until the runner supports provider selection. The runner reviews PRs before merging. Browser QC runs interactively against a tagged release batch using [engineerfamily-browser-qc](skills/engineerfamily-browser-qc/SKILL.md).
 
 ## Map
 | Path | What |
@@ -11,10 +15,11 @@ the agent inbox: questions and notices that agents send the user (`inbox.py`, la
 | `install.sh` | `install.sh [<tag>]` (`agent-runner install`): mirror, release worktree, validate, switch `current` atomically (the user runs it) |
 | `release.sh` | `agent-runner release [vX.Y.Z]`: tag `origin/main` as the next version and push it (the user runs it) |
 | `ci.sh` | Shared by both: CI verdict on a commit, newest `vX.Y.Z` tag, version compare |
-| `run.sh` | Cron entry (manager): upkeep, pick the next queued plan, run the implementer, gate, merge or send to preprod |
+| `run.sh` | Cron entry (manager): upkeep, pick the next queued plan, run the implementer, gate, review and merge |
 | `buildqueue.py` | Queue state, attempts, pause |
 | `gate.py` | Risk gate (plan risk + diff checks); `--plan` checks a plan's size budget |
-| `preprod.sh` | Single-occupant preprod lock: deploy a PR, health-check it, release it |
+| `preprod.sh` | Legacy single-PR preprod lock, deploy and health checks |
+| `scripts/browser-qc-session.sh` | Start a pinned preprod batch on the VPS and tear it down when QC ends |
 | `inbox.py` | Inbox issues in this repo, plus an ntfy push |
 | `intake.py` | `scan`: queue plans pushed to an opted-in repo's `origin/<base>` with `**Queue:** yes` (every tick; refusals as notices) |
 | `usage.py` | Claude usage gate (session and weekly caps, weekly pacing, daytime reserve) and `status` |

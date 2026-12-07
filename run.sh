@@ -3,10 +3,9 @@
 #   */5 * * * * $HOME/.local/bin/agent-runner run
 # Everything before `claude -p` is plain bash/Python, so an empty queue costs no Claude usage.
 #
-# 1. Upkeep: pick up your inbox replies, close notices of finished items, tag merged PRs (versions.py), release/advance
-#    the global preprod lock (preprod.sh tick).
+# 1. Upkeep: pick up inbox replies, close notices of finished items and tag merged PRs (versions.py).
 # 2. Health gate: while disk is critical (health.py gate), no Claude run starts; upkeep above still ran.
-#    Then one stage with work to do: preprod checks, validator review, or the resolver (one Opus try on an item that
+#    Then one stage with work to do: validator review or the resolver (one Opus try on an item that
 #    would have been blocked: `awaiting-resolve`), before any new implementer run.
 # 3. `buildqueue.py next` picks a due `<repo>/<slug>` (honours pause, optional daily cap, attempt limit) or we exit.
 #    Then usage.py checks Claude usage (one tiny Haiku probe; 5-hour and 7-day windows) against the session cap, daytime
@@ -17,7 +16,7 @@
 #    repo's agents/settings/implement.json and agents/mcp.json. It validates, pushes, opens a PR and writes a result file.
 #    It cannot merge. After your answer, or after a run stopped at the usage limit, the next run resumes that session.
 # 6. This script decides the merge: the repo's full validation again, gate.py --config (plan risk + diff checks), and green
-#    CI → merge with the repo's merge method; otherwise the PR waits for preprod (preprod.sh) and you.
+#    CI → merge with the repo's merge method, after validator approval.
 #
 # AGENT_DRY_RUN=1 logs each decision ("would …") to runs.log and stops before anything with side effects.
 set -uo pipefail
@@ -32,12 +31,18 @@ env_file=$("${CFG[@]}" env-file) && . "$env_file"
 STATE=${AGENT_RUNNER_STATE:-$HOME/.local/state/agent-runner}
 MAX_RUNTIME=${AGENT_MAX_RUNTIME:-3h}
 DRY=${AGENT_DRY_RUN:-}
+LEGACY_PREPROD=${AGENT_LEGACY_PREPROD:-0}
 # Opus has a 1M-token window, so long runs never auto-compacted and re-sent 250-380k tokens of context every turn.
 # Compact at 200k instead (AGENT_COMPACT_WINDOW in the env file overrides it).
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW=${AGENT_COMPACT_WINDOW:-200000}
 export AGENT_RUNNER_STATE=$STATE
-mkdir -p "$STATE/logs" "$STATE/results" "$STATE/worktrees" "$STATE/configs"
-Q=(python3 "$HERE/buildqueue.py")
+private() (umask 077; "$@")
+private_log() (umask 077; : >> "$1")
+private mkdir -p "$STATE/logs" "$STATE/results" "$STATE/configs"
+mkdir -p "$STATE/worktrees"
+private_log "$STATE/runs.log"
+private_log "$STATE/run.lock"
+Q=(private python3 "$HERE/buildqueue.py")
 stamp() { date -u +%FT%TZ; }
 say() { echo "$(stamp) $*" >> "$STATE/runs.log"; }
 # cost <log> <role> <model> <bytes>: a `cost` line in runs.log for the Claude run that wrote <log> past its first <bytes>
@@ -80,13 +85,14 @@ versions_sync() {
              rm -f "$seen" "$fails"
              return 0 ;;
     esac
-    mkdir -p "$STATE/versions"
+    private mkdir -p "$STATE/versions"
     cause=$(printf '%s\n' "$out" | tail -n1)
     [ -n "$cause" ] || cause="exit $rc"
     if [ "$rc" = 3 ]; then
         rm -f "$fails"
     else
         n=$(( $(cat "$fails" 2>/dev/null || echo 0) + 1 ))
+        private_log "$fails"
         printf '%s\n' "$n" > "$fails"
     fi
     [ -f "$seen" ] && [ "$(cat "$seen")" = "$cause" ] && return 0  # logged and notified when it first happened
@@ -101,15 +107,15 @@ versions_sync() {
 $cause
 
 Merged PRs are tagged on the next tick after this is fixed. \`agent-runner versions status $1\` shows the tags and releases." \
-        >> "$STATE/runs.log" 2>&1 && printf '%s\n' "$cause" > "$seen"
+        >> "$STATE/runs.log" 2>&1 && private_log "$seen" && printf '%s\n' "$cause" > "$seen"
     return 0
 }
 
-# preprod_follow <repo> <pr>: after merging <pr> in <repo>, tag it (with [release]) and put preprod on <repo>'s new tag (or
-# base), unless another PR holds the lock (its release does it). Reads $STATE/configs/<repo>.toml (load_item wrote it).
-preprod_follow() {
+# after_merge <repo> <pr>: tag the merged release. In legacy mode also refresh preprod if available.
+after_merge() {
     local repo=$1 pr=$2 rtoml=$STATE/configs/$1.toml holder rbase rgh
     [ "$("${CFG[@]}" get "$rtoml" release.tags 2>/dev/null)" = True ] && versions_sync "$repo"  # the tag first: preprod shows it
+    [ "$LEGACY_PREPROD" = 1 ] || return 0
     [ -n "$("${CFG[@]}" get "$rtoml" preprod.deploy 2>/dev/null)" ] || return 0
     rbase=$("${CFG[@]}" get "$rtoml" repo.base 2>/dev/null)
     rgh=$("${CFG[@]}" get "$rtoml" repo.github 2>/dev/null)
@@ -127,7 +133,11 @@ preprod_follow() {
 
 # 1. Upkeep
 if [ -n "$DRY" ]; then
-    say "dry run: would poll the inbox, sync versions and tick preprod"
+    if [ "$LEGACY_PREPROD" = 1 ]; then
+        say "dry run: would poll the inbox, sync versions and tick preprod"
+    else
+        say "dry run: would poll the inbox and sync versions"
+    fi
     python3 "$HERE/intake.py" scan --dry-run >> "$STATE/runs.log" 2>&1 || true  # writes nothing
     python3 "$HERE/prcomments.py" scan --dry-run >> "$STATE/runs.log" 2>&1 || true
 else
@@ -141,7 +151,7 @@ else
     for repo_file in "$HOME"/.config/agent-runner/repos/*.env; do
         [ -e "$repo_file" ] && versions_sync "$(basename "$repo_file" .env)"
     done
-    "$HERE/preprod.sh" tick >> "$STATE/runs.log" 2>&1
+    [ "$LEGACY_PREPROD" = 1 ] && "$HERE/preprod.sh" tick >> "$STATE/runs.log" 2>&1
 fi
 # Every runner PR's status block, from queue state (catches up PRs a missed update left stale). A dry run only logs.
 python3 "$HERE/prstatus.py" sync ${DRY:+--dry-run} >> "$STATE/runs.log" 2>&1
@@ -227,6 +237,7 @@ load_item() {
     git -C "$AGENT_REPO" fetch -q origin
     base_ref=$(git -C "$AGENT_REPO" rev-parse --abbrev-ref origin/HEAD 2>/dev/null) || base_ref=origin/${AGENT_BASE:-main}
     toml=$STATE/configs/$repo.toml
+    private_log "$toml"
     if ! git -C "$AGENT_REPO" show "$base_ref:agents/runner.toml" > "$toml" 2>/dev/null; then
         block "no agents/runner.toml on $base_ref" "no runner.toml" "Commit agents/runner.toml to $base_ref, then re-queue $key."
     fi
@@ -241,7 +252,10 @@ $problems"
     VALIDATE_FULL=$(cfg validate.full)
     export GH_REPO
     plan=$PLANS/$slug.md
-    if ! git -C "$AGENT_REPO" cat-file -e "origin/$BASE:$plan" 2>/dev/null; then
+    base_sha=$(git -C "$AGENT_REPO" rev-parse "origin/$BASE")
+    trusted_plan=$STATE/configs/$repo-$slug.plan.md
+    private_log "$trusted_plan"
+    if ! git -C "$AGENT_REPO" show "$base_sha:$plan" > "$trusted_plan" 2>/dev/null; then
         block "$plan is not on origin/$BASE" "plan not on $BASE" \
             "Commit and push $plan, then re-queue it with /schedule-build $slug."
     fi
@@ -252,6 +266,34 @@ pr_plan() {
     if [ -f "$1/$plan" ]; then echo "$plan"
     elif [ -f "$1/$PLANS/done/$slug.md" ]; then echo "$PLANS/done/$slug.md"
     else echo "$plan"; fi
+}
+
+worktree_at_pr() {
+    local pr=$1 sha=$2 target=$3 fetched
+    fetched=$(git -C "$AGENT_REPO" fetch -q origin "pull/$pr/head" &&
+        git -C "$AGENT_REPO" rev-parse FETCH_HEAD) || return 1
+    [ "$fetched" = "$sha" ] && git -C "$AGENT_REPO" worktree add -q --detach "$target" "$sha"
+}
+
+validate_commit() {
+    local wt=$1 sha=$2 log=$3
+    (cd "$wt" && [ "$(git rev-parse HEAD)" = "$sha" ] &&
+        [ -z "$(git status --porcelain --untracked-files=no)" ] &&
+        bash -c "$VALIDATE_FULL" >> "$log" 2>&1 &&
+        [ "$(git rev-parse HEAD)" = "$sha" ] &&
+        [ -z "$(git status --porcelain --untracked-files=no)" ])
+}
+
+gate_commit() {
+    local wt=$1 sha=$2 verdict rc
+    [ "$(git -C "$wt" rev-parse HEAD)" = "$sha" ] || return 1
+    verdict=$(cd "$wt" && python3 "$HERE/gate.py" "$trusted_plan" --config "$toml" --base "$base_sha")
+    rc=$?
+    python3 -c 'import json, sys
+tier = json.loads(sys.argv[1]).get("tier")
+if (tier, int(sys.argv[2])) not in (("low", 0), ("review", 1)):
+    sys.exit(1)
+print(tier)' "$verdict" "$rc" 2>/dev/null
 }
 
 # hold_or_notify <title> <body> <stage>: where the item would be blocked. `buildqueue.py hold` gives the resolver one try
@@ -296,38 +338,73 @@ fix_blocked() {
 Unresolved: ${unresolved:-[]}" "$3"
 }
 
-# merge_pr <pr>: green CI, then merge with the repo's method. 1 = CI red or timed out, 2 = no checks, 3 = merge failed,
-# 4 = conflicts with $BASE (files in $conflict_files). GitHub runs no CI on a conflicting PR, so that comes first: the base
-# is merged into the PR when it merges cleanly, and the CI wait is then on the new head. The head is read before the CI
-# wait and the merge is pinned to it (--match-head-commit): a push during or after the wait makes GitHub refuse the merge
-# (3) instead of merging a commit CI never passed. No readable head: 3 as well (fail closed).
+# Require the queue item's same-repo branch, target and immutable head before acting on a PR.
+pr_matches() {
+    local pr=$1 sha=$2 actual
+    [[ $pr =~ ^[1-9][0-9]*$ && $sha =~ ^[0-9a-f]{40}$ ]] || return 1
+    actual=$(gh pr view "$pr" --repo "$GH_REPO" --json headRefOid,headRefName,baseRefName,isCrossRepository \
+        -q '[.headRefOid, .headRefName, .baseRefName, .isCrossRepository] | @tsv' 2>/dev/null) || return 1
+    [ "$actual" = "$sha"$'\t'"agent/$slug"$'\t'"$BASE"$'\t'false ]
+}
+
+# Wait for the check rollup belonging to the commit itself. Some fine-grained tokens can only read Actions runs.
+ci_commit() {
+    local sha=$1 result state count waited=0
+    local query='query($owner: String!, $name: String!, $sha: GitObjectID!) {
+      repository(owner: $owner, name: $name) {
+        object(oid: $sha) { ... on Commit {
+          statusCheckRollup { state contexts(first: 1) { totalCount } }
+        } }
+      }
+    }'
+    while :; do
+        if ! result=$(timeout 60s gh api graphql -f query="$query" -f owner="${GH_REPO%/*}" -f name="${GH_REPO#*/}" -f sha="$sha" \
+                --jq '.data.repository.object.statusCheckRollup | [.state, .contexts.totalCount] | @tsv' 2>&1); then
+            [[ $result == *"Resource not accessible"* ]] || return 1
+            ci_runs "$sha"
+            return $?
+        fi
+        read -r state count <<< "$result"
+        if [[ $count =~ ^[1-9][0-9]*$ ]]; then
+            case $state in
+                SUCCESS) return 0 ;;
+                FAILURE|ERROR) return 1 ;;
+            esac
+        fi
+        if [ "$waited" -ge "${AGENT_CI_WAIT:-1800}" ]; then
+            [[ $count =~ ^[1-9][0-9]*$ ]] && return 1
+            return 2
+        fi
+        sleep 30
+        waited=$((waited + 30))
+    done
+}
+
+# A conflict resolution can change the head. Send it through validation/review again.
+# 1 = CI failed, 2 = no CI, 3 = GitHub refused merge, 4 = conflict, 5 = mismatched commit.
 merge_pr() {
-    local checks rc head
+    local pr=$1 sha=$2 rc
     conflict_files=
-    if [ "$(pr_mergeable "$1")" = CONFLICTING ]; then
-        sync_base "$1"
-        [ $? = 1 ] && return 4
+    if ! pr_matches "$pr" "$sha"; then
+        say "$key: PR #$pr is unavailable or no longer matches approved commit $sha"
+        return 5
     fi
-    head=$(gh pr view "$1" --repo "$GH_REPO" --json headRefOid -q .headRefOid 2>/dev/null)
-    if ! [[ $head =~ ^[0-9a-f]{6,64}$ ]]; then
-        say "$key: can't read PR #$1's head commit, so it isn't merged"
+    if [ "$(pr_mergeable "$pr")" = CONFLICTING ]; then
+        sync_base "$pr" "$sha" && [ "$synced_sha" != "$sha" ] && return 5
+        return 4
+    fi
+    ci_commit "$sha"
+    rc=$?
+    pr_matches "$pr" "$sha" || return 5
+    if [ "$rc" = 2 ] && [ "$(pr_mergeable "$pr")" = CONFLICTING ]; then
+        sync_base "$pr" "$sha" && [ "$synced_sha" != "$sha" ] && return 5
+        return 4
+    fi
+    [ "$rc" = 0 ] || return "$rc"
+    if ! gh pr merge "$pr" --repo "$GH_REPO" "--$MERGE" --delete-branch --match-head-commit "$sha" >/dev/null 2>&1; then
+        pr_matches "$pr" "$sha" || return 5
         return 3
     fi
-    if ! checks=$(timeout 30m gh pr checks "$1" --repo "$GH_REPO" --watch --fail-fast 2>&1); then
-        if [[ $checks == *"Resource not accessible"* ]]; then
-            ci_runs "$1"
-            rc=$?
-            [ "$rc" = 2 ] && [ "$(pr_mergeable "$1")" = CONFLICTING ] && return 4
-            [ "$rc" = 0 ] || return "$rc"
-        else
-            if [[ $checks == *"no checks reported"* ]]; then
-                [ "$(pr_mergeable "$1")" = CONFLICTING ] && return 4
-                return 2
-            fi
-            return 1
-        fi
-    fi
-    gh pr merge "$1" --repo "$GH_REPO" "--$MERGE" --delete-branch --match-head-commit "$head" >/dev/null 2>&1 || return 3
 }
 # pr_mergeable <pr>: MERGEABLE, CONFLICTING or UNKNOWN. GitHub computes it lazily, so UNKNOWN is polled 6 times, 10 s apart.
 pr_mergeable() {
@@ -339,13 +416,13 @@ pr_mergeable() {
     done
     echo UNKNOWN
 }
-# sync_base <pr>: merge origin/$BASE into the PR branch in a temp worktree. 0 = merged cleanly and pushed (a normal push),
+# sync_base <pr> <expected-sha>: merge origin/$BASE into the PR branch in a temp worktree. 0 = merged cleanly and pushed (a normal push),
 # 1 = real conflicts (the files in $conflict_files, the merge aborted), 2 = couldn't try (logged; the CI wait goes on as before).
 sync_base() {
-    local head swt rc
+    local head=agent/$slug swt rc expected=$2
     conflict_files=
-    head=$(gh pr view "$1" --repo "$GH_REPO" --json headRefName -q .headRefName 2>/dev/null)
-    [ -n "$head" ] || { say "$key: can't read PR #$1's branch to merge $BASE into it"; return 2; }
+    synced_sha=
+    pr_matches "$1" "$expected" || return 2
     swt=$STATE/worktrees/$repo/sync-$1
     mkdir -p "$(dirname "$swt")"
     git -C "$AGENT_REPO" worktree remove --force "$swt" 2>/dev/null
@@ -354,8 +431,13 @@ sync_base() {
         say "$key: can't check out PR #$1's branch $head to merge $BASE into it"
         return 2
     fi
-    if git -C "$swt" merge -q --no-edit "origin/$BASE" >> "$STATE/runs.log" 2>&1; then
-        if git -C "$swt" push -q origin "HEAD:refs/heads/$head" >> "$STATE/runs.log" 2>&1; then
+    if [ "$(git -C "$swt" rev-parse HEAD)" != "$expected" ]; then
+        git -C "$AGENT_REPO" worktree remove --force "$swt" >/dev/null 2>&1
+        return 2
+    fi
+    if git -C "$swt" merge -q --no-edit "$base_sha" >> "$STATE/runs.log" 2>&1; then
+        synced_sha=$(git -C "$swt" rev-parse HEAD)
+        if git -C "$swt" push -q origin "$synced_sha:refs/heads/$head" >> "$STATE/runs.log" 2>&1; then
             say "$key: merged $BASE into PR #$1 (clean), CI re-runs"
             sleep "${AGENT_CI_SETTLE:-30}"  # let the new head's checks register before the CI wait
             rc=0
@@ -392,11 +474,10 @@ conflict_back() {
     gh pr comment "$1" --repo "$GH_REPO" --body "Not merged yet: $why. Back to the implementer for a conflict round." >/dev/null 2>&1
     say "$key: PR #$1 $why, back to the implementer for a conflict round"
 }
-# ci_runs <pr>: CI through the Actions runs of the PR head, for a token that can't read the check rollup (agent-runner).
+# ci_runs <sha>: CI through the Actions runs of the PR head, for a token that can't read the check rollup (agent-runner).
 # Waits up to 30 min for a run to show up. 0 = all green, 1 = one failed (or gh failed), 2 = no run.
 ci_runs() {
-    local sha ids id waited=0
-    sha=$(gh pr view "$1" --repo "$GH_REPO" --json headRefOid -q .headRefOid 2>/dev/null) && [ -n "$sha" ] || return 1
+    local sha=$1 ids id waited=0
     while ids=$(gh run list --repo "$GH_REPO" --commit "$sha" --json databaseId -q '.[].databaseId' 2>/dev/null) || return 1
           [ -z "$ids" ]; do
         [ "$waited" -ge "${AGENT_CI_WAIT:-1800}" ] && return 2
@@ -412,6 +493,7 @@ merge_failure() {  # merge_failure <merge_pr exit code>: why it didn't merge, fo
         2) echo "no CI checks on this repo, so it isn't merged without them" ;;
         3) echo "CI is green but gh pr merge failed" ;;
         4) echo "conflicts with $BASE${conflict_files:+ in $conflict_files}" ;;
+        5) echo "PR does not match the validated branch, base or commit" ;;
         *) echo "CI is red or timed out" ;;
     esac
 }
@@ -434,21 +516,38 @@ closed_by_hand() {
     if [ "$state" = MERGED ]; then
         "${Q[@]}" set "$key" "merged_at=$(stamp)"
         say "$key: PR #$pr was merged by hand, done"
-        preprod_follow "$repo" "$pr"
+        after_merge "$repo" "$pr"
     else
         "${Q[@]}" cancel "$key"
         say "$key: PR #$pr was closed by hand, cancelled"
-        [ "$(cut -f1,2 "$STATE/preprod.lock" 2>/dev/null)" = "$repo"$'\t'"$pr" ] && "$HERE/preprod.sh" release "$repo" >> "$STATE/runs.log" 2>&1
+        [ "$LEGACY_PREPROD" = 1 ] && [ "$(cut -f1,2 "$STATE/preprod.lock" 2>/dev/null)" = "$repo"$'\t'"$pr" ] && "$HERE/preprod.sh" release "$repo" >> "$STATE/runs.log" 2>&1
     fi
     return 0
+}
+
+return_to_review() {
+    "${Q[@]}" unset "$key" reviewed_sha review_verdict review_summary review_attempts preprod_verdict preprod_attempts
+    "${Q[@]}" set "$key" status=awaiting-review
+    say "$key: PR #$1 returned to full review ($2)"
 }
 
 # 3a. Preprod stage (design D3): an approved `review` PR now on preprod gets its Human test steps run by the validator.
 STORAGE_STATE=$HOME/.config/agent-runner/preprod-storage-state.json  # the dev test account's session (ROADMAP AM3)
 preprod_stage() {
     local pr url host base_url netrc_env netrc signed tmpd pwt presult plog vsettings vprompt verdict summary left tries held pstart
-    local comment left_count since deployed rc
+    local comment left_count since deployed= lock_repo= lock_pr= reviewed review_verdict rc
     pr=$("${Q[@]}" get "$key" pr)
+    [ ! -r "$STATE/preprod.lock" ] || read -r lock_repo lock_pr deployed _ < "$STATE/preprod.lock"
+    reviewed=$("${Q[@]}" get "$key" reviewed_sha 2>/dev/null)
+    review_verdict=$("${Q[@]}" get "$key" review_verdict 2>/dev/null)
+    if [ "$lock_repo" != "$repo" ] || [ "$lock_pr" != "$pr" ] || [ "$deployed" != "$reviewed" ] \
+            || [ "$review_verdict" != approve ] || ! pr_matches "$pr" "$deployed"; then
+        if [ "$lock_repo" = "$repo" ] && [ "$lock_pr" = "$pr" ]; then
+            "$HERE/preprod.sh" release "$repo" >> "$STATE/runs.log" 2>&1
+        fi
+        return_to_review "$pr" "preprod commit no longer matches approval"
+        return 0
+    fi
     url=$(cfg preprod.health | head -n1 | cut -f1)
     host=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "$url")
     base_url=$(python3 -c 'import sys, urllib.parse; u = urllib.parse.urlsplit(sys.argv[1]); print(f"{u.scheme}://{u.netloc}/")' "$url")
@@ -462,7 +561,9 @@ preprod_stage() {
     pwt=$STATE/worktrees/$repo/preprod-$pr
     presult=$STATE/results/$repo/$slug.preprod.json
     plog=$STATE/logs/$(date -u +%Y%m%dT%H%MZ)-$repo-$slug.preprod.log
-    mkdir -p "$(dirname "$pwt")" "$(dirname "$presult")"
+    mkdir -p "$(dirname "$pwt")"
+    private mkdir -p "$(dirname "$presult")"
+    private_log "$plog"
     rm -f "$presult"
     # The validator settings deny reading ~/.config/agent-runner, so its curl gets a private copy of the netrc in $tmpd.
     if [ -n "$netrc" ] && [ -f "$netrc" ]; then
@@ -471,7 +572,7 @@ preprod_stage() {
     fi
     signed=$(python3 "$HERE/mcp_config.py" write "$tmpd/mcp.json" ${netrc:+--netrc "$netrc"} --host "$host" \
         --storage-state "$STORAGE_STATE" | sed -n 's/^signed_in=//p')
-    if ! { git -C "$AGENT_REPO" fetch -q origin "pull/$pr/head" && git -C "$AGENT_REPO" worktree add -q --detach "$pwt" FETCH_HEAD; }; then
+    if ! worktree_at_pr "$pr" "$deployed" "$pwt"; then
         rm -rf "$tmpd"
         say "$key: can't check out PR #$pr for the preprod check"
         return 0
@@ -496,7 +597,6 @@ base_url=sys.argv[5], result_file=sys.argv[6], signed_in=sys.argv[7], netrc_file
     say "$key: validator (preprod) exit $?"
     cost "$plog" preprod claude-sonnet-5-5 "$pstart"
     rm -rf "$tmpd"  # it holds the basic-auth password
-    deployed=$(git -C "$pwt" rev-parse HEAD)
     git -C "$AGENT_REPO" worktree remove --force "$pwt"
     field() { python3 -c 'import json,sys; v = json.load(open(sys.argv[1])).get(sys.argv[2], ""); print("\n".join(f"- {x}" for x in v) if isinstance(v, list) else v)' "$presult" "$1" 2>/dev/null; }
     verdict=$(field verdict)
@@ -523,8 +623,10 @@ base_url=sys.argv[5], result_file=sys.argv[6], signed_in=sys.argv[7], netrc_file
     case $verdict in
         approve)
             left=$(field left_for_you)
-            if merge_pr "$pr"; then
-                preprod_follow "$repo" "$pr"
+            if [ "$(cut -f1-3 "$STATE/preprod.lock" 2>/dev/null)" != "$repo"$'\t'"$pr"$'\t'"$deployed" ]; then
+                return_to_review "$pr" "preprod changed during validation"
+            elif merge_pr "$pr" "$deployed"; then
+                after_merge "$repo" "$pr"
                 left_count=$(printf '%s' "$left" | grep -c '^- ')
                 "${Q[@]}" set "$key" status=done "merged_at=$(stamp)" "left_count=$left_count"
                 say "$key: preprod checks passed, PR #$pr merged"
@@ -541,6 +643,9 @@ ${left:-nothing left}"
                     "${Q[@]}" unset "$key" preprod_verdict preprod_attempts review_attempts review_verdict review_summary rerun reviewed_sha
                     gh pr edit "$pr" --repo "$GH_REPO" --remove-label awaiting-preprod >/dev/null 2>&1
                     conflict_back "$pr"
+                elif [ "$rc" = 5 ]; then
+                    "$HERE/preprod.sh" release "$repo" >> "$STATE/runs.log" 2>&1
+                    return_to_review "$pr" "head changed after preprod validation"
                 else
                     hold_or_notify "PR #$pr passed preprod but not merged" "$(merge_failure "$rc"): https://github.com/$GH_REPO/pull/$pr. $held" merge
                 fi
@@ -560,9 +665,23 @@ $(field failed)")" = blocked ]; then
     esac
 }
 
-if key=$("${Q[@]}" oldest on-preprod --without preprod_verdict); then
+if [ "$LEGACY_PREPROD" = 1 ] && key=$("${Q[@]}" oldest on-preprod --without preprod_verdict); then
     load_item
     closed_by_hand || preprod_stage
+    pr_status
+    exit 0
+fi
+
+# Resume PRs left in the old preprod queue with a fresh review of their current head.
+if [ "$LEGACY_PREPROD" != 1 ] && { key=$("${Q[@]}" oldest awaiting-preprod) || key=$("${Q[@]}" oldest on-preprod); }; then
+    load_item
+    if ! closed_by_hand; then
+        pr=$("${Q[@]}" get "$key" pr)
+        dry "return $key PR #$pr to review for browser QC cutover"
+        "${Q[@]}" unset "$key" rerun deploy_failed preprod_comment preprod_summary
+        return_to_review "$pr" "browser QC cutover"
+        gh pr edit "$pr" --repo "$GH_REPO" --remove-label awaiting-preprod --remove-label on-preprod >/dev/null 2>&1 || true
+    fi
     pr_status
     exit 0
 fi
@@ -599,20 +718,31 @@ elif notes:
 }
 review_stage() {
     local pr rwt rresult rlog vsettings vprompt verdict summary tries head since round n max findings model model_name mode limit role rstart
-    local label rc
+    local label rc diff_base
     pr=$("${Q[@]}" get "$key" pr)
     dry "run validator (review) for $key PR #$pr"
     usage_gate
     rwt=$STATE/worktrees/$repo/review-$pr
     rresult=$STATE/results/$repo/$slug.review.json
     rlog=$STATE/logs/$(date -u +%Y%m%dT%H%MZ)-$repo-$slug.review.log
-    mkdir -p "$(dirname "$rwt")" "$(dirname "$rresult")"
+    mkdir -p "$(dirname "$rwt")"
+    private mkdir -p "$(dirname "$rresult")"
+    private_log "$rlog"
     rm -f "$rresult"
-    git -C "$AGENT_REPO" fetch -q origin "pull/$pr/head" && git -C "$AGENT_REPO" worktree add -q --detach "$rwt" FETCH_HEAD \
-        || { say "$key: can't check out PR #$pr for review"; return 0; }
+    head=$(gh pr view "$pr" --repo "$GH_REPO" --json headRefOid -q .headRefOid 2>/dev/null)
+    if ! pr_matches "$pr" "$head"; then
+        hold_or_notify "PR #$pr cannot be reviewed" "$(merge_failure 5)" review
+        return 0
+    fi
+    worktree_at_pr "$pr" "$head" "$rwt" || { say "$key: can't check out PR #$pr for review"; return 0; }
+    if ! diff_base=$(git -C "$rwt" merge-base "$base_sha" "$head"); then
+        git -C "$AGENT_REPO" worktree remove --force "$rwt"
+        hold_or_notify "PR #$pr cannot be reviewed" "The PR head and $BASE have no common ancestor." review
+        return 0
+    fi
     vsettings=$STATE/configs/$repo.validate.json
+    private_log "$vsettings"
     validator_settings "$vsettings"
-    head=$(git -C "$rwt" rev-parse HEAD)
     since=$("${Q[@]}" get "$key" reviewed_sha 2>/dev/null)
     round=$(last_round)
     { read -r n; read -r max; findings=$(cat); } <<< "$round"
@@ -639,7 +769,7 @@ result_file=sys.argv[5], validate_full=sys.argv[6], since_sha=sys.argv[7], label
         role=review
         limit=1h
         vprompt=$(python3 -c 'import sys; print(open(sys.argv[1]).read().format(repo=sys.argv[2], pr=sys.argv[3], plan_path=sys.argv[4],
-result_file=sys.argv[5], validate_full=sys.argv[6]))' "$HERE/prompts/review-pr.md" "$GH_REPO" "$pr" "$(pr_plan "$rwt")" "$rresult" "$VALIDATE_FULL")
+result_file=sys.argv[5], validate_full=sys.argv[6], base_sha=sys.argv[7]))' "$HERE/prompts/review-pr.md" "$GH_REPO" "$pr" "$(pr_plan "$rwt")" "$rresult" "$VALIDATE_FULL" "$diff_base")
     fi
     say "$key: validator ($mode) start for PR #$pr (log $rlog)"
     rstart=$(size "$rlog")
@@ -655,6 +785,10 @@ result_file=sys.argv[5], validate_full=sys.argv[6]))' "$HERE/prompts/review-pr.m
     summary=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("summary",""))' "$rresult" 2>/dev/null)
     # A list field of the review result as JSON ([] when missing, empty or not a list).
     rfield() { python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get(sys.argv[2]); print(json.dumps(v if isinstance(v, list) else []))' "$rresult" "$1" 2>/dev/null || echo '[]'; }
+    if ! pr_matches "$pr" "$head"; then
+        return_to_review "$pr" "head changed during review"
+        return 0
+    fi
     case $verdict in
         # reviewed_sha: what the next re-review diffs from (a run without a verdict keeps the previous one)
         changes|approve|blocked) "${Q[@]}" set "$key" "review_verdict=$verdict" "review_summary=$summary" "reviewed_sha=$head" ;;
@@ -669,20 +803,22 @@ Findings: $(rfield findings)" --unresolved "$(rfield unresolved)")" = blocked ];
                 fix_blocked "$pr" "$summary" review
             fi ;;
         approve)
-            if [ -n "$(cfg preprod.deploy)" ]; then
+            if [ "$LEGACY_PREPROD" = 1 ] && [ -n "$(cfg preprod.deploy)" ]; then
                 "${Q[@]}" set "$key" status=awaiting-preprod
                 gh pr edit "$pr" --repo "$GH_REPO" --add-label awaiting-preprod >/dev/null 2>&1
                 say "$key: validator approved PR #$pr, awaiting preprod"
-            elif merge_pr "$pr"; then
+            elif merge_pr "$pr" "$head"; then
                 "${Q[@]}" set "$key" status=done "merged_at=$(stamp)"
                 say "$key: validator approved PR #$pr, merged"
-                preprod_follow "$repo" "$pr"
+                after_merge "$repo" "$pr"
                 notify "merged PR #$pr after review" "The validator approved it and CI is green: https://github.com/$GH_REPO/pull/$pr"
             else
                 rc=$?
                 if [ "$rc" = 4 ]; then
                     "${Q[@]}" unset "$key" review_attempts review_verdict review_summary rerun reviewed_sha
                     conflict_back "$pr"
+                elif [ "$rc" = 5 ]; then
+                    return_to_review "$pr" "head changed after review"
                 else
                     hold_or_notify "PR #$pr approved but not merged" "$(merge_failure "$rc"): https://github.com/$GH_REPO/pull/$pr" merge
                 fi
@@ -724,8 +860,8 @@ resolve_ci_log() {
     [ -s "$2" ]
 }
 resolve_stage() {
-    local pr stage title body rwt rbranch rresult rlog rstart last ci_log settings prompt code action class summary diagnosis
-    local verdict tier rc
+    local pr stage title body rwt rbranch rresult rlog rstart last ci_log settings prompt code action class summary diagnosis head
+    local tier rc
     local -a mcp=()
     pr=$("${Q[@]}" get "$key" pr 2>/dev/null)
     stage=$("${Q[@]}" get "$key" block_stage 2>/dev/null) || stage=implement  # set by hand: no hold fields
@@ -750,7 +886,8 @@ resolve_stage() {
     fi
     rresult=$STATE/results/$repo/$slug.resolve.json
     rlog=$STATE/logs/$(date -u +%Y%m%dT%H%MZ)-$repo-$slug.resolve.log
-    mkdir -p "$(dirname "$rresult")"
+    private mkdir -p "$(dirname "$rresult")"
+    private_log "$rlog"
     rm -f "$rresult"
     case $stage in
         review|preprod) last=$STATE/results/$repo/$slug.$stage.json ;;
@@ -758,6 +895,7 @@ resolve_stage() {
     esac
     ci_log=$STATE/results/$repo/$slug.ci-failed.log
     rm -f "$ci_log"
+    private_log "$ci_log"
     resolve_ci_log "$pr" "$ci_log" || { rm -f "$ci_log"; ci_log=none; }
     settings=$rwt/agents/settings/implement.json
     [ -f "$settings" ] || settings=$rwt/scripts/agent/settings.json
@@ -792,7 +930,8 @@ block_title=a[6], block_body=a[7], result_json=a[8], log_paths=a[9], ci_log=a[10
     class=$(rfield class)
     summary=$(rfield summary)
     diagnosis=$(rfield diagnosis)
-    if [ "$action" = fixed ] && ! (cd "$rwt" && bash -c "$VALIDATE_FULL" >> "$rlog" 2>&1); then
+    head=$(git -C "$rwt" rev-parse HEAD)
+    if [ "$action" = fixed ] && ! validate_commit "$rwt" "$head" "$rlog"; then
         action=give-up
         diagnosis="The resolver said fixed, but \`$VALIDATE_FULL\` fails in its worktree. ${diagnosis:-$summary}"
     fi
@@ -807,18 +946,20 @@ block_title=a[6], block_body=a[7], result_json=a[8], log_paths=a[9], ci_log=a[10
             if [ "$stage" = review ] || [ "$stage" = preprod ]; then
                 tier=review
             else
-                verdict=$(cd "$rwt" && python3 "$HERE/gate.py" "$plan" --config "$toml" --base "origin/$BASE")
-                tier=$(echo "$verdict" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tier"])' 2>/dev/null)
-                "${Q[@]}" set "$key" "tier=${tier:-review}"
+                tier=$(gate_commit "$rwt" "$head") || {
+                    hold_or_notify "PR #$pr risk gate failed" "Could not evaluate the resolver's commit." merge
+                    return 0
+                }
+                "${Q[@]}" set "$key" "tier=$tier"
             fi
-            if [ "$tier" = low ]; then
+            if [ "$tier" = low ] && [ "$LEGACY_PREPROD" = 1 ]; then
                 gh pr edit "$pr" --repo "$GH_REPO" --remove-label ci-failed >/dev/null 2>&1
                 sleep "${AGENT_CI_SETTLE:-30}"  # let the resolver's push register its checks before the CI wait
-                if merge_pr "$pr"; then
+                if merge_pr "$pr" "$head"; then
                     "${Q[@]}" set "$key" status=done "merged_at=$(stamp)"
                     say "$key: PR #$pr merged after the resolver's fix"
                     notify "merged PR #$pr" "Merged to $BASE after green CI (gate tier low, after a resolver fix): https://github.com/$GH_REPO/pull/$pr"
-                    preprod_follow "$repo" "$pr"
+                    after_merge "$repo" "$pr"
                     git -C "$AGENT_REPO" worktree remove --force "$rwt"
                 else
                     rc=$?
@@ -883,6 +1024,7 @@ done
 "${Q[@]}" start "$key"
 result=$STATE/results/$repo-$slug.json
 log=$STATE/logs/$(date -u +%Y%m%dT%H%MZ)-$repo-$slug.log
+private_log "$log"
 rm -f "$result"
 notes=$("${Q[@]}" get "$key" notes 2>/dev/null || echo "[]")
 
@@ -1036,63 +1178,66 @@ fi
 
 # 6. The agent reports `ready` (PR open, validated) / `question` / `blocked`. Turn `ready` into merged or review.
 status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$result" 2>/dev/null)
-if [ "$status" = ready ] && ! (cd "$wt" && bash -c "$VALIDATE_FULL" >> "$log" 2>&1); then
-    say "$key: agent said ready but '$VALIDATE_FULL' failed; counting a failed attempt"
-    rm -f "$result"
-    status=""
-fi
 conflicted=
 if [ "$status" = ready ]; then
     pr=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pr"])' "$result")
-    # A conflicting PR gets no CI: merge the base in first, so the gate and the validator see a mergeable PR.
+    head=$(git -C "$wt" rev-parse HEAD)
     conflict_files=
-    if [ "$(pr_mergeable "$pr")" = CONFLICTING ]; then
-        sync_base "$pr"
-        [ $? = 1 ] && conflicted=1
+    if ! pr_matches "$pr" "$head"; then
+        final=blocked
+        not_merged=$(merge_failure 5)
+    elif [ "$(pr_mergeable "$pr")" = CONFLICTING ]; then
+        sync_base "$pr" "$head"
+        if [ "$?" = 0 ] && git -C "$wt" merge -q --ff-only "$synced_sha"; then
+            head=$synced_sha
+        else
+            conflicted=1
+            final=blocked
+        fi
     fi
-    if [ -n "$conflicted" ]; then
-        final=blocked  # `finish` records the PR; conflict_back below re-queues it for a conflict round
-    else
-        verdict=$(cd "$wt" && python3 "$HERE/gate.py" "$plan" --config "$toml" --base "origin/$BASE")
-        tier=$(echo "$verdict" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tier"])')
-        "${Q[@]}" set "$key" "tier=$tier"
-        if [ "$tier" = review ]; then
-            final=needs-review  # the validator reviews it on a later tick (review stage above)
-            gh pr comment "$pr" --repo "$GH_REPO" --body "Risk gate: \`review\`, so a validator reviews it next.
-\`\`\`json
-$verdict
-\`\`\`" >/dev/null
-        elif merge_pr "$pr"; then
+    if [ "${final:-}" != blocked ]; then
+        if ! validate_commit "$wt" "$head" "$log"; then
+            say "$key: agent said ready but '$VALIDATE_FULL' failed; counting a failed attempt"
+            rm -f "$result"
+            final=
+        elif ! tier=$(gate_commit "$wt" "$head"); then
+            final=blocked
+            not_merged="risk gate did not return a valid result"
+        elif [ "$tier" = review ] || [ "$LEGACY_PREPROD" != 1 ]; then
+            "${Q[@]}" set "$key" "tier=$tier"
+            final=needs-review
+            gh pr comment "$pr" --repo "$GH_REPO" --body "Risk gate: $tier. A validator reviews this PR before merge." >/dev/null
+        elif merge_pr "$pr" "$head"; then
+            "${Q[@]}" set "$key" "tier=$tier"
             final=merged
             "${Q[@]}" set "$key" "merged_at=$(stamp)"
             notify "merged PR #$pr" "Merged to $BASE after green CI (gate tier low): https://github.com/$GH_REPO/pull/$pr"
-            preprod_follow "$repo" "$pr"
+            after_merge "$repo" "$pr"
         else
-            # Not merged (gate tier low): the PR stays open, labelled ci-failed, and the item is blocked. Preprod is only
-            # for `review` PRs the validator approved, so a repo without [preprod] can't get stuck waiting for it.
+            # A low-tier PR that cannot merge stays open and can require operator attention.
             # A conflict instead goes back to the implementer (conflict_back below), with no label.
             merge_rc=$?
             final=blocked
             if [ "$merge_rc" = 4 ]; then
                 conflicted=1
+            elif [ "$merge_rc" = 5 ]; then
+                "${Q[@]}" unset "$key" reviewed_sha review_verdict review_summary
+                final=needs-review
             else
                 not_merged=$(merge_failure "$merge_rc")
                 gh pr edit "$pr" --repo "$GH_REPO" --add-label ci-failed >/dev/null 2>&1 \
                     || { gh label create ci-failed --repo "$GH_REPO" --force >/dev/null; gh pr edit "$pr" --repo "$GH_REPO" --add-label ci-failed >/dev/null; }
-                gh pr comment "$pr" --repo "$GH_REPO" --body "Not merged: $not_merged. Risk gate: \`$tier\`
-\`\`\`json
-$verdict
-\`\`\`" >/dev/null
+                gh pr comment "$pr" --repo "$GH_REPO" --body "Not merged: $not_merged. Risk gate: $tier." >/dev/null
             fi
         fi
     fi
     [ -n "$conflicted" ] && not_merged=$(merge_failure 4)
-    python3 - "$result" "$final" "${not_merged:-}" <<'EOF'
+    [ -n "$final" ] && python3 - "$result" "$final" "${not_merged:-}" <<'EOF'
 import json, sys
 path, final, not_merged = sys.argv[1], sys.argv[2], sys.argv[3]
 data = json.load(open(path)); data["status"] = final
 if not_merged:
-    data["summary"] = f"PR #{data['pr']} not merged: {not_merged}"
+    data["summary"] = f"PR #{data.get('pr', 'unknown')} not merged: {not_merged}"
 json.dump(data, open(path, "w"))
 EOF
 fi
@@ -1122,5 +1267,5 @@ pr_status
 # Cap the Docker build cache: a full validation can rebuild an image, and a busted dependency layer adds ~750 MB, so a
 # chain of runs could fill the disk. Recent layers stay, so rebuilds stay fast.
 docker builder prune -f --keep-storage "${AGENT_BUILD_CACHE_KEEP:-3GB}" >> "$STATE/runs.log" 2>&1 || true
-"$HERE/preprod.sh" tick >> "$STATE/runs.log" 2>&1
+[ "$LEGACY_PREPROD" = 1 ] && "$HERE/preprod.sh" tick >> "$STATE/runs.log" 2>&1
 exit 0

@@ -5,15 +5,15 @@ The plan the PR implements: {plan_path} (in this checkout, which is the PR head)
 
 Steps:
 1. Read the plan in full: its Goal, every task's **Files:** and **What:**, and its Validation section.
-2. Read the diff: `gh pr diff {pr} --repo {repo}`.
+2. Read the diff: `git diff {base_sha}..HEAD`.
 3. Run the repo's full validation: `{validate_full}`. Note each failing step.
 4. Run the `/code-review` skill on the diff at medium effort: `/code-review medium`.
 5. Check each finding against the plan's Goal and Files. Keep only real defects: a bug, a failing check, a test weakened to pass,
    or something the plan requires that is missing. Style, naming and taste are never defects.
    A change the user asked for in a `/fix` PR comment is in scope, even where the plan doesn't name it.
 6. Check that every task the plan marks `**Runs:** unattended` has `**Status:** ✅`. One exception: a task that can only run
-   against preprod (its Runs or What line says so) and is `⏭️ skipped` for that reason is not a defect. The runner deploys
-   the PR to preprod only after you approve, and the preprod stage covers it: note it as "left for the preprod stage".
+   against preprod (its Runs or What line says so) and is `⏭️ skipped` for that reason may be left for browser QC.
+   List each deferred check in the review so the release operator can pick it up.
 7. Decide:
    - `approve`: validation passes, no real defects, the plan's tasks are done.
    - `changes`: one or more real defects or missing plan requirements the implementer can fix. List each with file:line and what to change.

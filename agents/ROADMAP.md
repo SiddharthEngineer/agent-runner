@@ -54,6 +54,8 @@ Later plans cite the planned interfaces of earlier ones, and each has a Task 0 c
 | A31 | Resolver, part 1: `awaiting-resolve` status and `queue hold`, `prompts/resolve.md`, PR status line | [resolver-1-agent](plans/done/resolver-1-agent.md) | agent-runner | ✅ | A29 |
 | A32 | Resolver, part 2: every block with fixable work goes to a one-shot Opus resolver first (replaces triage); the user hears only if it fails | [resolver-2-wiring](plans/done/resolver-2-wiring.md) | agent-runner | ✅ | A31 |
 | A33 | Preprod deploys name a tag or a branch (a PR by its branch, checked against the approved sha; a merge by its newest tag); the runner stops opening pin PRs (prod pins move only with engineerfamily `make prod-release`, E15) | [runner-18-float-pins](plans/done/runner-18-float-pins.md) | agent-runner | ✅ | A29 |
+| A34 | VPS-triggered desktop QC | [Retired plan](plans/runner-19-desktop-qc.md) | agent-runner | Retired | Replaced by interactive release batch QC |
+| A35 | Browser QC for a tagged site release batch | [Browser QC workflow](../README.md#browser-qc-for-a-release-batch) | agent-runner, engineerfamily | Implemented in development | Owner rollout pending |
 
 ## Manual steps (you)
 
