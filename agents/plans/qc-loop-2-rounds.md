@@ -48,7 +48,7 @@ expiry and the skill path. It contains no addresses.
 `blocked` from staging (a held lock or a failed health check) notifies once and retries next tick without using a round.
 **Validate:** `pytest tests/test_qc.py -q` covers every branch above, with `gh`, `git` and `make` stubbed and a fake
 clock → passes.
-**Status:** ✅ 2026-12-07 (0a4d9c5)
+**Status:** ✅ 2026-12-07 (e0e3b1e)
 
 ### Task 2: wire it into the tick
 **Runs:** unattended
@@ -57,7 +57,7 @@ clock → passes.
 `[ -n "${AGENT_INBOX_REPO:-}" ] && python3 "$HERE/qc.py" tick >> "$STATE/runs.log" 2>&1 || true`.
 In a dry run, log `dry run: would tick the QC loop` instead.
 **Validate:** the `tests/test_run.py` dry-run test sees the new log line → passes.
-**Status:** ❌
+**Status:** ✅ 2026-12-07 (this commit)
 
 ### Task 3: PC-side setup docs
 **Runs:** unattended
