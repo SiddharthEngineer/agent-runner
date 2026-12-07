@@ -40,7 +40,7 @@ Commands:
 Only `open` and `close` are the owner's; the runner calls the rest. Log each change to `runs.log` with a `qc:` prefix.
 **Validate:** `uv run --with pytest pytest tests/test_qc.py -q` covers open, refuse a second open, close, status JSON
 and file mode 0600, all in a temp `AGENT_RUNNER_STATE` → passes.
-**Status:** ✅ 2026-12-07 (this commit)
+**Status:** ✅ 2026-12-07 c470f9a
 
 ### Task 2: unattended `stage` and `teardown`
 **Runs:** unattended
@@ -63,7 +63,7 @@ and file mode 0600, all in a temp `AGENT_RUNNER_STATE` → passes.
 - `teardown` clears the batch.
 
 `bash -n scripts/browser-qc-session.sh` passes.
-**Status:** ❌
+**Status:** ✅ 2026-12-07
 
 ### Task 3: docs and the engineerfamily config keys
 **Runs:** unattended
