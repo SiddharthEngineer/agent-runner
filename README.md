@@ -45,7 +45,10 @@ Agents never push tags or run `install.sh`.
 | `health` | `health.py` | VPS health `check` and fixed-rule `clean` |
 | `preprod` | `preprod.sh` | Single-occupant preprod lock: deploy a PR, health-check it, release it |
 | `versions` | `versions.py` | Tags and GitHub releases for repos with `[release]`: `sync`, `promote`, `status` (see Versions and releases) |
-| `qc` | `qc.py` | Browser-QC loop: `open`/`close` (the owner's), `status`, `stage`/`teardown`/`tick` (the runner's; see Unattended loop) |
+| `qc` | `qc.py` | Browser-QC loop: `open`/`close` (the owner's), `status`, `stage`/`teardown`/`tick` (the runner's; see Unattended loop), `expire` (the VPS timer during desktop dispatch) |
+| `browser-jobs` | `browser_jobs.py` | `claim`/`submit`/`status` of a staged batch by a desktop browser worker (SQLite leases in `$STATE/qc/`) |
+| `browser-worker` | `browser_worker.py` | One desktop browser job: claim, run the local adapter, submit (see `agents/PORTABLE-RUNNER.md`) |
+| `coordinator` | `coordinator.py` | Desktop dispatch: `start`/`status [--remote]`/`stop` (Windows: `scripts\coordinator.cmd`) |
 | `run` | `run.sh` | The cron entry (manager) |
 | `check-commands` | `commands_diff.py` | How the repos' `.claude/commands` differ once repo names, base branches and validate commands are swapped for placeholders |
 | `version` | | The installed tag |
@@ -293,6 +296,11 @@ issue URL. For Codex, that's `codex exec` from Windows Task Scheduler, with the 
 Claude, it's a scheduled task in the desktop app. The agent posts its report on the issue, closes it, and pushes fix
 plans with `**Queue:** yes`; the runner does the rest. The browser profile stays signed in to preprod as the dev test
 account, plus a second test account for join flows. The agent never gets VPS access.
+
+Once the VPS runs a release with `browser-jobs`, the scheduled task claims the batch instead of watching the issue:
+`scripts\browser-worker.cmd claim --worker <id>` gives a lease and the exact batch, the agent runs the skill in the
+desktop app's built-in browser, and `browser-worker submit --lease … --result-file …` posts the report and closes the
+issue from the VPS. Only one desktop can hold a batch's lease ([PORTABLE-RUNNER](agents/PORTABLE-RUNNER.md#browser-worker)).
 
 Cost: each round starts fresh from the skill, the issue and its PRs, not from earlier chat history, so a round costs
 about what one QC pass does (a report is ~2k tokens; a carried chat history would be 100k+).

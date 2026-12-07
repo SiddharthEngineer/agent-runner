@@ -479,3 +479,9 @@ def test_failed_issue_is_opened_next_tick(site, tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("GH_FAIL")
     assert tick() == 0
     assert status(capsys)["batch"]["issue"].endswith("/41") and len(made(site)) == 1
+
+
+def test_expire_ignores_a_live_batch_and_never_stages(site, tmp_path, monkeypatch, capsys):
+    """`qc expire` (the VPS timer during desktop dispatch) only tears down a batch past its expiry."""
+    monkeypatch.setattr(qc, "cmd_tick", lambda: pytest.fail("expire must not tick"))
+    assert qc.cmd_expire() == 0

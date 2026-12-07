@@ -71,6 +71,17 @@ def loop_path() -> Path:
     return qc_dir() / "loop.json"
 
 
+@contextmanager
+def state_lock():
+    """Serialize loop transitions separately from the potentially long build lock."""
+    fd = os.open(qc_dir() / "loop.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def load() -> dict | None:
     """The loop, open or closed, or None if there has never been one."""
     path = loop_path()
@@ -555,6 +566,15 @@ def cmd_tick() -> int:
     return tick_batch(loop, batch) if batch else tick_next(loop)
 
 
+def cmd_expire() -> int:
+    """Service an expired batch without staging or dispatching other work."""
+    loop = load()
+    batch = loop and not loop.get("closed") and loop.get("batch")
+    if batch and now() >= parse_iso(batch["expires"]):
+        return tick_batch(loop, batch)
+    return 0
+
+
 def cmd_status(as_json: bool) -> int:
     loop = load()
     if as_json:
@@ -594,19 +614,25 @@ def main(argv: list[str]) -> int:
     t = sub.add_parser("teardown")
     t.add_argument("--why")
     sub.add_parser("tick")
+    sub.add_parser("expire")
     args = p.parse_args(argv)
     try:
-        if args.cmd == "open":
-            return cmd_open(args.repo, args.rounds)
-        if args.cmd == "close":
-            return cmd_close(args.why)
         if args.cmd == "status":
             return cmd_status(args.json)
-        if args.cmd == "stage":
-            return cmd_stage(args.tag)
-        if args.cmd == "tick":
-            return cmd_tick()
-        return cmd_teardown(args.why)
+        if args.cmd in ("tick", "expire"):
+            config.load_env()
+        with state_lock():
+            if args.cmd == "open":
+                return cmd_open(args.repo, args.rounds)
+            if args.cmd == "close":
+                return cmd_close(args.why)
+            if args.cmd == "stage":
+                return cmd_stage(args.tag)
+            if args.cmd == "tick":
+                return cmd_tick()
+            if args.cmd == "expire":
+                return cmd_expire()
+            return cmd_teardown(args.why)
     except Fail as exc:
         print(f"qc: {exc}", file=sys.stderr)
         return exc.code

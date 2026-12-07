@@ -60,6 +60,19 @@ dry() {  # dry <what>: in a dry run, log "would <what>" and stop here
     exit 0
 }
 
+# During desktop dispatch, the VPS timer still services expired preprod batches.
+dispatch_source=${AGENT_RUNNER_SOURCE:-vps}
+dispatch_owner=${AGENT_RUNNER_DISPATCH:-vps}
+if [ "$dispatch_source" = desktop ] && [ "$dispatch_owner" != desktop ]; then
+    say "desktop dispatch refused: VPS dispatch still selected"
+    exit 1
+fi
+if [ "$dispatch_owner" = desktop ] && [ "$dispatch_source" != desktop ]; then
+    # qc.py writes its own timestamped runs.log lines; keep only its errors.
+    [ -n "$DRY" ] || python3 "$HERE/qc.py" expire > /dev/null 2>> "$STATE/runs.log"
+    exit $?
+fi
+
 exec 9>"$STATE/run.lock"
 flock -n 9 || exit 0
 

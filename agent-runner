@@ -20,6 +20,9 @@ usage: agent-runner <command> [args...]
   preprod  preprod.sh      preprod lock: deploy, status, release
   versions versions.py     tags and releases (repos with [release]): sync|promote|status <repo>
   qc       qc.py           browser-QC loop: open|close|status (the owner's), stage|teardown|tick (the runner's)
+  browser-jobs browser_jobs.py   claim, submit or inspect desktop browser QC on the VPS
+  browser-worker browser_worker.py   run one desktop browser job
+  coordinator coordinator.py   control desktop orchestration
   run      run.sh          the cron entry (manager)
   check-commands commands_diff.py   how the repos' PIV commands differ: check-commands <repo> <repo>...
   version                  the installed tag
@@ -34,6 +37,8 @@ cmd=$1; shift
 case $cmd in
     queue) exec python3 "$HERE/buildqueue.py" "$@" ;;
     gate|inbox|intake|usage|config|health|versions|qc) exec python3 "$HERE/$cmd.py" "$@" ;;
+    browser-jobs|browser-worker) exec python3 "$HERE/${cmd//-/_}.py" "$@" ;;
+    coordinator) exec python3 "$HERE/coordinator.py" "$@" ;;
     preprod|run|release|install) exec "$HERE/$cmd.sh" "$@" ;;
     check-commands) exec python3 "$HERE/commands_diff.py" "$@" ;;
     version)
