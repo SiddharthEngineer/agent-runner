@@ -219,3 +219,19 @@ def test_intake_problems(tmp_path):
     with pytest.raises(config.ConfigError) as err:
         config.load(write(tmp_path, MINIMAL + '[intake]\nenabled = "yes"\nauto = true\n'))
     assert err.value.problems == ["intake.enabled must be true or false", "unknown key intake.auto"]
+
+
+def test_qc_table(tmp_path):
+    assert config.load(write(tmp_path, MINIMAL)).qc is None
+    assert config.load(write(tmp_path, MINIMAL + "[qc]\n")).qc == config.Qc(None, 120)
+    cfg = config.load(write(tmp_path, MINIMAL + '[qc]\nseed = "make seed member={member}"\nttl_minutes = 60\n'))
+    assert cfg.qc == config.Qc("make seed member={member}", 60)
+
+
+def test_qc_problems(tmp_path):
+    with pytest.raises(config.ConfigError) as err:
+        config.load(write(tmp_path, MINIMAL + '[qc]\nttl_minutes = 0\nrounds = 2\n'))
+    assert err.value.problems == ["qc.ttl_minutes must be 1-480", "unknown key qc.rounds"]
+    with pytest.raises(config.ConfigError) as err:
+        config.load(write(tmp_path, MINIMAL + '[qc]\nseed = "make -C /srv/engineerfamily-prod seed"\n'))
+    assert any(p.startswith("qc.seed looks like a prod command") for p in err.value.problems)

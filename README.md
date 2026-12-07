@@ -45,6 +45,7 @@ Agents never push tags or run `install.sh`.
 | `health` | `health.py` | VPS health `check` and fixed-rule `clean` |
 | `preprod` | `preprod.sh` | Single-occupant preprod lock: deploy a PR, health-check it, release it |
 | `versions` | `versions.py` | Tags and GitHub releases for repos with `[release]`: `sync`, `promote`, `status` (see Versions and releases) |
+| `qc` | `qc.py` | Browser-QC loop: `open`/`close` (the owner's), `status`, `stage`/`teardown` (the runner's; see Unattended loop) |
 | `run` | `run.sh` | The cron entry (manager) |
 | `check-commands` | `commands_diff.py` | How the repos' `.claude/commands` differ once repo names, base branches and validate commands are swapped for placeholders |
 | `version` | | The installed tag |
@@ -241,11 +242,45 @@ with the explicit tag. If an issue is found, fix it on the VPS, then stage and t
 ~/src/agent-runner/scripts/browser-qc-session.sh vX.Y.Z
 ```
 
-**Agent staging is approved** (owner, 2026-12-07). Once the [qc-loop](agents/plans/qc-loop-1-stage.md) plans ship, the
+**Agent staging is approved** (owner, 2026-12-07). Once the [qc-loop](agents/plans/done/qc-loop-1-stage.md) plans ship, the
 owner opens a loop with `agent-runner qc open --repo engineerfamily --rounds 3`. From then until the loop closes, the
 runner stages each new batch on preprod and tears it down without a terminal. QC agents on the PC hand back through a
 `qc-ready` inbox issue, and fix plans queue through `[intake]` (on in engineerfamily and xmas-gifts). The interactive
 helper above stays for one-off batches. Prod is still released only by the owner.
+
+#### Unattended loop (`qc.py`)
+
+```bash
+agent-runner qc open --repo engineerfamily --rounds 3   # the owner's: 1-5 rounds (default 3); one loop at a time
+agent-runner qc status [--json]                          # round, the staged batch (tag, commits, expiry), history
+agent-runner qc close [--why TEXT]                       # the owner's: tears down any staged batch, then closes
+```
+
+While a loop is open, the runner calls `qc stage <tag>` and `qc teardown`. `stage` accepts only a `vX.Y.Z` tag on the
+site's `origin`. In the site's dev clone (`AGENT_REPO`), it runs `make preprod-deploy ref=<tag>` with the children
+floating at their newest tags (not the tag's pins, so a child fix needs no pins PR each round). Then it runs the `[qc]`
+seed and the `[preprod]` health checks, and records each `/srv/<name>-preprod` `HEAD`. If any step fails, it runs
+`preprod-down` and exits non-zero, naming the step. Before releasing, check that `make prod-changes v=<tag>` matches
+the tested commits. Each batch expires `ttl_minutes` after staging and is then torn down (part 2's tick).
+Staging only ever runs `preprod-deploy` and `preprod-down`. It takes `browser-qc.lock` without waiting: while the
+interactive helper runs, `stage` exits 4. The helper refuses to start while the loop has a batch staged. State is
+`~/.local/state/agent-runner/qc/loop.json` (0600). Each change adds a `qc:` line to `runs.log`. Deploy and seed output
+goes to `qc/stage.log`.
+
+The site's `agents/runner.toml` (checked by the prod guard, like `[preprod]`):
+
+```toml
+[qc]
+seed = "make -C /srv/engineerfamily-preprod preprod-wishlists-seed member={member}"  # optional; {member} is QC_SEED_MEMBER, shell-quoted
+ttl_minutes = 120                                                                     # optional, 1-480
+```
+
+Owner steps before the first loop:
+1. Add `QC_SEED_MEMBER=<dev test account>` to `~/.config/agent-runner/repos/engineerfamily.env` (only there; never in
+   a plan, log or issue).
+2. Add the `[qc]` section above to engineerfamily's `agents/runner.toml`.
+3. Make sure engineerfamily and xmas-gifts have `[intake] enabled = true`, so QC fix plans with `**Queue:** yes` queue
+   themselves.
 
 **QC browser accounts.** The Claude and Codex browsers on the owner's PC are signed in to three Google accounts: two
 admins (the dev test account and the owner's own) and one non-admin. QC uses the dev test account by default, the

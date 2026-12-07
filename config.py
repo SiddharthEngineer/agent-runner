@@ -96,6 +96,12 @@ class Intake:
 
 
 @dataclass(frozen=True)
+class Qc:
+    seed: str | None = None  # run after qc.py stages a batch; {member} is QC_SEED_MEMBER from repos/<name>.env
+    ttl_minutes: int = 120  # a staged batch's hard expiry
+
+
+@dataclass(frozen=True)
 class RunnerConfig:
     repo: Repo
     validate: Validate
@@ -103,6 +109,7 @@ class RunnerConfig:
     preprod: Preprod | None = None
     release: Release | None = None
     intake: Intake | None = None
+    qc: Qc | None = None
 
 
 class _Reader:
@@ -209,6 +216,16 @@ def _parse(data: dict) -> tuple[RunnerConfig | None, list[str]]:
         problems.extend(f"unknown key intake.{k}" for k in in_t if k != "enabled")
         intake = Intake(enabled=bool(enabled))
 
+    qc = None
+    qc_t = r.table(data, "qc", required=False)
+    if qc_t is not None:
+        qc_seed = r.get(qc_t, "qc", "seed", str, default=None)
+        ttl = r.get(qc_t, "qc", "ttl_minutes", int, default=120)
+        if ttl is not None and not 1 <= ttl <= 480:
+            problems.append("qc.ttl_minutes must be 1-480")
+        problems.extend(f"unknown key qc.{k}" for k in qc_t if k not in ("seed", "ttl_minutes"))
+        qc = Qc(seed=qc_seed, ttl_minutes=ttl or 120)
+
     if problems:
         return None, problems
     cfg = RunnerConfig(
@@ -218,20 +235,22 @@ def _parse(data: dict) -> tuple[RunnerConfig | None, list[str]]:
         preprod=preprod,
         release=release,
         intake=intake,
+        qc=qc,
     )
     return cfg, prod_problems(cfg)
 
 
 def prod_problems(cfg: RunnerConfig) -> list[str]:
-    """Every [preprod] command that mentions a prod target, project or checkout."""
-    if cfg.preprod is None:
-        return []
+    """Every [preprod] or [qc] command that mentions a prod target, project or checkout."""
+    commands = {f"preprod.{key}": getattr(cfg.preprod, key) for key in ("deploy", "release", "seed")} \
+        if cfg.preprod else {}
+    if cfg.qc:
+        commands["qc.seed"] = cfg.qc.seed
     problems = []
-    for key in ("deploy", "release", "seed"):
-        command = getattr(cfg.preprod, key)
+    for key, command in commands.items():
         for pattern in PROD_PATTERNS:
             if command and re.search(pattern, command):
-                problems.append(f"preprod.{key} looks like a prod command (matches {pattern!r})")
+                problems.append(f"{key} looks like a prod command (matches {pattern!r})")
     return problems
 
 

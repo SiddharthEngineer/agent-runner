@@ -1,0 +1,238 @@
+"""Tests for qc.py: the loop state and CLI, and unattended staging with stub `make`, `git` and `curl` on PATH."""
+
+import fcntl
+import json
+import os
+import stat
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import qc  # noqa: E402
+
+
+def status(capsys) -> dict:
+    capsys.readouterr()
+    assert qc.main(["status", "--json"]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_open_writes_loop_0600(tmp_path, capsys):
+    assert qc.main(["open", "--repo", "engineerfamily", "--rounds", "2"]) == 0
+    path = tmp_path / "state" / "qc" / "loop.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    loop = status(capsys)
+    assert loop["repo"] == "engineerfamily" and loop["rounds"] == 2 and loop["round"] == 0
+    assert loop["batch"] is None and loop["history"] == [] and loop["closed"] is None
+    assert "qc: opened a loop for engineerfamily" in (tmp_path / "state" / "runs.log").read_text()
+
+
+def test_open_defaults_and_limits(capsys):
+    assert qc.main(["open", "--repo", "engineerfamily", "--rounds", "6"]) == 2
+    assert qc.main(["open", "--repo", "Bad Name"]) == 2
+    assert qc.main(["open", "--repo", "engineerfamily"]) == 0
+    assert status(capsys)["rounds"] == 3
+
+
+def test_second_open_refused(capsys):
+    assert qc.main(["open", "--repo", "engineerfamily"]) == 0
+    assert qc.main(["open", "--repo", "engineerfamily"]) == 1
+    assert "already open" in capsys.readouterr().err
+
+
+def test_close_then_reopen_keeps_old_loop(tmp_path, capsys):
+    assert qc.main(["close"]) == 1  # nothing open
+    assert qc.main(["open", "--repo", "engineerfamily"]) == 0
+    assert qc.main(["close", "--why", "done for today"]) == 0
+    loop = status(capsys)
+    assert loop["closed"]["why"] == "done for today"
+    assert qc.main(["close"]) == 1
+    assert qc.main(["open", "--repo", "engineerfamily", "--rounds", "1"]) == 0
+    assert status(capsys)["closed"] is None
+    assert len(list((tmp_path / "state" / "qc").glob("loop-*.json"))) == 1
+
+
+def test_status_text(capsys):
+    assert qc.main(["status"]) == 0
+    assert "No QC loop" in capsys.readouterr().out
+    qc.main(["open", "--repo", "engineerfamily"])
+    capsys.readouterr()
+    assert qc.main(["status"]) == 0
+    assert "round 0 of 3" in capsys.readouterr().out
+
+
+TOML = """
+[repo]
+name = "engineerfamily"
+github = "o/engineerfamily"
+base = "main"
+merge = "squash"
+[validate]
+fast = "v"
+full = "v --full"
+[gate]
+high_risk = ["x"]
+doc_or_test = ["*.md"]
+[preprod]
+deploy = "make preprod-deploy ref={branch}"
+[[preprod.health]]
+url = "https://preprod.example.test/healthz"
+[qc]
+seed = "echo seed {member} >> \\"$STUB_LOG\\""
+"""
+
+# Each stub logs its call to $STUB_LOG. `git` answers the clone's fetch/show/ls-remote and the /srv checkouts' HEAD.
+STUBS = {
+    "make": """#!/usr/bin/env bash
+echo "make $*" >> "$STUB_LOG"
+case " $* " in *" ${MAKE_FAIL:-none} "*) exit 1 ;; esac
+""",
+    "git": """#!/usr/bin/env bash
+dir=.
+[ "$1" = -C ] && { dir=$2; shift 2; }
+echo "git $*" >> "$STUB_LOG"
+case $1 in
+    fetch) ;;
+    rev-parse) if [ "$2" = --abbrev-ref ]; then echo origin/main; else echo "sha-$(basename "$dir")"; fi ;;
+    show) cat "$STUB_TOML" ;;
+    ls-remote) [ "${!#}" = refs/tags/v1.7.6 ] ;;
+    *) exit 1 ;;
+esac
+""",
+    "curl": """#!/usr/bin/env bash
+echo "curl ${!#}" >> "$STUB_LOG"
+printf 'ok\\n%s' "${CURL_CODE:-200}"
+""",
+}
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    """A temp HOME with repos/engineerfamily.env, the stubs first on PATH, and an open loop. Returns the stub log."""
+    home = tmp_path / "home"
+    clone = tmp_path / "engineerfamily"
+    clone.mkdir()
+    repos = home / ".config" / "agent-runner" / "repos"
+    repos.mkdir(parents=True)
+    (repos / "engineerfamily.env").write_text(f"AGENT_REPO={clone}\nQC_SEED_MEMBER=dev@example.test\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in STUBS.items():
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    (tmp_path / "runner.toml").write_text(TOML)
+    log = tmp_path / "stub.log"
+    log.touch()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("STUB_LOG", str(log))
+    monkeypatch.setenv("STUB_TOML", str(tmp_path / "runner.toml"))
+    monkeypatch.setattr(qc, "HEALTH_DELAY", 0)
+    assert qc.main(["open", "--repo", "engineerfamily"]) == 0
+    return log
+
+
+def calls(log: Path) -> list[str]:
+    return [line for line in log.read_text().splitlines() if not line.startswith("git ")]
+
+
+def test_stage_runs_deploy_seed_health_in_order(site, tmp_path, capsys):
+    assert qc.main(["stage", "v1.7.6"]) == 0
+    assert calls(site) == [
+        f"make -C {tmp_path / 'engineerfamily'} preprod-deploy ref=v1.7.6",
+        "seed dev@example.test",
+        "curl https://preprod.example.test/healthz",
+    ]
+    batch = status(capsys)["batch"]
+    assert batch["tag"] == "v1.7.6" and batch["issue"] is None
+    assert batch["commits"] == {n: f"sha-{n}-preprod" for n in qc.CHECKOUTS}
+    expires = datetime.fromisoformat(batch["expires"].replace("Z", "+00:00"))
+    assert abs(expires - datetime.now(timezone.utc) - timedelta(minutes=120)) < timedelta(minutes=1)
+    assert "dev@example.test" not in (tmp_path / "state" / "runs.log").read_text()
+    assert qc.main(["stage", "v1.7.6"]) == 1  # one batch at a time
+
+
+def test_stage_refuses_bad_or_unknown_tags(site):
+    assert qc.main(["stage", "main"]) == 2
+    assert qc.main(["stage", "v9.9.9"]) == 1
+    assert calls(site) == []
+
+
+def test_stage_needs_seed_member(site, tmp_path):
+    (tmp_path / "home" / ".config" / "agent-runner" / "repos" / "engineerfamily.env").write_text(
+        f"AGENT_REPO={tmp_path / 'engineerfamily'}\n")
+    assert qc.main(["stage", "v1.7.6"]) == 1
+    assert calls(site) == []
+
+
+def test_failing_health_tears_down(site, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CURL_CODE", "502")
+    assert qc.main(["stage", "v1.7.6"]) == 1
+    made = [c for c in calls(site) if c.startswith("make")]
+    assert made[-1].endswith("preprod-down") and calls(site).count("curl https://preprod.example.test/healthz") == 6
+    assert status(capsys)["batch"] is None
+    assert "failed at health" in (tmp_path / "state" / "runs.log").read_text()
+
+
+def test_failing_deploy_tears_down(site, monkeypatch):
+    monkeypatch.setenv("MAKE_FAIL", "preprod-deploy")
+    assert qc.main(["stage", "v1.7.6"]) == 1
+    assert calls(site)[-1].endswith("preprod-down") and not any(c.startswith("seed") for c in calls(site))
+
+
+def test_held_lock_exits_4(site, tmp_path):
+    fd = os.open(tmp_path / "state" / "browser-qc.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        assert qc.main(["stage", "v1.7.6"]) == 4
+    finally:
+        os.close(fd)
+    assert calls(site) == []
+
+
+def test_teardown_clears_batch(site, capsys):
+    assert qc.main(["stage", "v1.7.6"]) == 0
+    assert qc.main(["teardown", "--why", "round done"]) == 0
+    assert calls(site)[-1].endswith("preprod-down")
+    assert status(capsys)["batch"] is None
+    assert qc.main(["teardown"]) == 0  # nothing staged: no preprod-down
+    assert sum(c.endswith("preprod-down") for c in calls(site)) == 1
+
+
+def test_failed_teardown_keeps_batch(site, monkeypatch, capsys):
+    assert qc.main(["stage", "v1.7.6"]) == 0
+    monkeypatch.setenv("MAKE_FAIL", "preprod-down")
+    assert qc.main(["close"]) == 1
+    loop = status(capsys)
+    assert loop["batch"]["tag"] == "v1.7.6" and loop["closed"] is None
+
+
+def test_cli_open_stage_status_close(site, tmp_path):
+    """The plan's Validation run, through the agent-runner CLI."""
+    qc.main(["close"])
+    cli = [str(ROOT / "agent-runner"), "qc"]
+    run = lambda *a: subprocess.run([*cli, *a], capture_output=True, text=True)  # noqa: E731
+    assert run("open", "--repo", "engineerfamily", "--rounds", "3").returncode == 0
+    assert run("stage", "v1.7.6").returncode == 0
+    loop = json.loads(run("status", "--json").stdout)
+    assert loop["round"] == 0 and loop["batch"]["commits"]["engineerfamily"] == "sha-engineerfamily-preprod"
+    assert run("close").returncode == 0
+    assert calls(site)[-1].endswith("preprod-down")
+
+
+def test_interactive_session_refuses_while_staged(site, tmp_path):
+    assert qc.main(["stage", "v1.7.6"]) == 0
+    # The script finds the site at ../../engineerfamily and wants a terminal on stdin; `script` gives it one.
+    copy = tmp_path / "agent-runner" / "scripts" / "browser-qc-session.sh"
+    copy.parent.mkdir(parents=True)
+    copy.write_text((ROOT / "scripts" / "browser-qc-session.sh").read_text())
+    copy.chmod(0o755)
+    out = subprocess.run(["script", "-qec", f"{copy} v1.7.6", "/dev/null"],
+                         capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert out.returncode == 1 and "staged on preprod" in out.stdout
+    assert sum(c.startswith("make") for c in calls(site)) == 1

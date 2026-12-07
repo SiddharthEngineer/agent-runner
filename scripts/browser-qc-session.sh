@@ -14,6 +14,18 @@ umask 077
 mkdir -p "$state"
 exec 9>"$state/browser-qc.lock"
 flock -n 9 || { echo "A browser QC session is already active." >&2; exit 1; }
+# The runner's QC loop (qc.py) holds preprod between its stage and teardown without this lock.
+if staged=$(python3 -c 'import json, sys
+loop = json.load(open(sys.argv[1]))
+batch = loop.get("batch")
+if batch and not loop.get("closed"):
+    print(batch["tag"], batch["expires"])
+else:
+    sys.exit(1)' "$state/qc/loop.json" 2>/dev/null); then
+    echo "The runner's QC loop has batch ${staged% *} staged on preprod until ${staged#* }. See agent-runner qc status;" \
+        "agent-runner qc close ends the loop and tears it down." >&2
+    exit 1
+fi
 
 cleanup() {
     local rc=$?
