@@ -87,7 +87,7 @@ and file mode 0600, all in a temp `AGENT_RUNNER_STATE` → passes.
 4. `agent-runner qc close`: preprod goes down (`curl -sI https://preprod.engineerfamily.net/healthz` stops answering 200).
 
 ## Decisions
-1. The loop is opt-in per run (`qc open`), so unattended staging happens only when the owner has asked for a loop.
+1. The owner approved agent-run preprod staging on 2026-12-07 (recorded in AGENTS.md here and in engineerfamily). It stays opt-in per loop (`qc open`), so staging happens only while the owner has a loop open.
 2. Rounds stage children floating at their newest tags, so a child fix needs no pins PR every round. The report lists the
    child commits, and the owner checks `make prod-changes v=<tag>` matches before releasing (Wishlists' pin `hold` still applies).
 3. Unattended staging shares `browser-qc.lock` with the interactive script, so they can never both drive preprod.

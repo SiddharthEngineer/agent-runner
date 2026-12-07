@@ -241,6 +241,17 @@ with the explicit tag. If an issue is found, fix it on the VPS, then stage and t
 ~/src/agent-runner/scripts/browser-qc-session.sh vX.Y.Z
 ```
 
+**Agent staging is approved** (owner, 2026-12-07). Once the [qc-loop](agents/plans/qc-loop-1-stage.md) plans ship, the
+owner opens a loop with `agent-runner qc open --repo engineerfamily --rounds 3`. From then until the loop closes, the
+runner stages each new batch on preprod and tears it down without a terminal. QC agents on the PC hand back through a
+`qc-ready` inbox issue, and fix plans queue through `[intake]` (on in engineerfamily and xmas-gifts). The interactive
+helper above stays for one-off batches. Prod is still released only by the owner.
+
+**QC browser accounts.** The Claude and Codex browsers on the owner's PC are signed in to three Google accounts: two
+admins (the dev test account and the owner's own) and one non-admin. QC uses the dev test account by default, the
+non-admin for permission boundaries and join flows, and the owner's account only when a step names it. Seeds use
+`QC_SEED_MEMBER` from `~/.config/agent-runner/repos/engineerfamily.env`.
+
 During cutover, the owner releases and installs the updated runner, removes any non-site registrations from
 `~/.config/agent-runner/repos/` (currently `agent-runner.env`), and stops any old preprod deployment with
 `make -C ~/src/engineerfamily preprod-down`. Review the existing queue before removing registrations and cancel or

@@ -22,6 +22,7 @@ Use the local browser tools in Claude or Codex and an isolated browser profile s
 ## Working in the browser
 
 - Read pages as text (the accessibility tree) first. Take a screenshot only for layout, colour or images.
+- The browser is signed in to three Google accounts: two admins (the dev test account and the owner's own) and one non-admin. To switch, sign out of the site and pick another already-signed-in account on Google's account chooser. Never type a password or a code, and never sign an account out of Google itself. Use the dev test account by default, the non-admin for permission boundaries and joining by invite (instead of a private window), and the owner's account only when a step names it. In reports, name accounts by role, never by address.
 - Type only synthetic data: the dev test account's own address where a step says "your email", `example.com` addresses for anyone else, and names starting `QC` (for example `QC Kid`, `QC Gift B`) so leftovers are easy to spot.
 - Steps that need the VPS (seed commands), a second account, a phone, email or money are `left_for_you` unless the session provides them. Say exactly what the owner has to run.
 - Many shops block link previews and return only the site name. Use a page known to publish Open Graph tags (for example `https://github.com/`) to prove the preview fills the form, and treat a shop's empty preview as allowed.
@@ -53,7 +54,7 @@ Post one report per batch, on the batch's `qc-ready` inbox issue when there is o
 
 ## Loop mode
 
-When an inbox issue labelled `qc-ready` hands you the batch (see `agents/plans/qc-loop-*.md` in agent-runner), the runner has already staged it and will tear it down. Don't ask the owner to stage it.
+When an inbox issue labelled `qc-ready` hands you the batch (see `agents/plans/qc-loop-*.md` in agent-runner), the runner has already staged it and will tear it down. The owner approved agent staging of preprod on 2026-12-07, so don't ask the owner to stage it.
 
 1. Use the tag, commits, PRs and round from the issue, and check that preprod still serves them.
 2. Run the steps and post the report on the issue. Then close the issue, which tells the runner QC is done.

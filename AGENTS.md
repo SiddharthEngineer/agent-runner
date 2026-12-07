@@ -6,7 +6,7 @@ the agent inbox: questions and notices that agents send the user (`inbox.py`, la
 
 ## Engine selection
 
-Planning happens in an interactive session. `run.sh` uses Claude for implementation, PR review and resolution. A plan from Codex still follows that path. The intended cross-provider workflow pairs the planner with QC and uses the other provider for implementation. Coordinate that split explicitly until the runner supports provider selection. The runner reviews PRs before merging. Browser QC runs interactively against a tagged release batch using [engineerfamily-browser-qc](skills/engineerfamily-browser-qc/SKILL.md).
+Planning happens in an interactive session. `run.sh` uses Claude for implementation, PR review and resolution. A plan from Codex still follows that path. The intended cross-provider workflow pairs the planner with QC and uses the other provider for implementation. Coordinate that split explicitly until the runner supports provider selection. The runner reviews PRs before merging. Browser QC runs against a tagged release batch using [engineerfamily-browser-qc](skills/engineerfamily-browser-qc/SKILL.md), on the owner's PC with Claude or Codex.
 
 ## Map
 | Path | What |
@@ -45,6 +45,7 @@ Seeded on 2026-10-19 from Strelitzia `scripts/agent/` at c4873de. Since the cuto
 ## Rules
 - Standard library only (Python 3.11+, `tomllib`). bash for the cron entry points.
 - Never deploy prod, run `agent-runner release`/`install`/`versions promote`, edit the user's crontab or `~/.config/agent-runner/*`: those are the user's (Manual steps in the ROADMAP).
+- **Preprod staging is approved for agents** (owner, 2026-12-07): while a QC loop is open (`agent-runner qc open`, the owner's), the runner may stage and tear down release batches on preprod (`qc.py`), and browser-QC agents may push fix plans with `**Queue:** yes` to repos with `[intake]`. Preprod only: prod deploys, tags and releases stay the owner's.
 - Agents never push tags or edit releases. Only the runner's `versions sync` does, for repos with `[release]`.
 - Tests never touch the real config or state dirs: set `HOME`/`AGENT_RUNNER_STATE` to a temp dir.
 - Never put secrets, personal data or job data in an inbox issue, a plan or a log line.
