@@ -22,7 +22,7 @@ STATE=${AGENT_RUNNER_STATE:-$HOME/.local/state/agent-runner}
 LOCK=$STATE/preprod.lock
 Q=(python3 "$HERE/buildqueue.py")
 CFG=(python3 "$HERE/config.py")
-mkdir -p "$STATE"
+(umask 077; mkdir -p "$STATE")
 trap 'rm -f "${RTOML:-}"' EXIT
 
 holder() {  # prints "<repo> <pr>"; fails when preprod is free
@@ -84,7 +84,7 @@ with_ref() {  # with_ref <command> <branch or tag> <sha>: the command with {bran
 # dev clone), refuse it unless its tip is <sha> (what was approved; empty: any tip), check it out in APP_DIR, then run the
 # deploy and seed. The tip goes to refs/preprod/deploy, not FETCH_HEAD, which another fetch in the dev clone could replace.
 deploy_ref() {
-    local kind=$1 name=$2 sha=${3:-} dir=${APP_DIR:-$AGENT_REPO} ref specs tip
+    local kind=$1 name=$2 sha=${3:-} dir=${APP_DIR:-$AGENT_REPO} ref specs tip status
     # The name goes into a bash -c command line ({branch}), so only plain ref characters.
     [[ $name =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || { echo "preprod: refusing ref name '$name'"; return 1; }
     case "$kind" in
@@ -101,12 +101,18 @@ deploy_ref() {
     sha=$tip
     if [ -n "$APP_DIR" ]; then
         git -C "$APP_DIR" checkout -q --detach "$tip" || return 1
+        status=$(git -C "$APP_DIR" status --porcelain --untracked-files=no) || return 1
+        if [ -n "$status" ]; then
+            echo "preprod: deployment checkout has tracked modifications"
+            return 1
+        fi
     fi
     # Deploy and seed output (docker build logs) goes to its own file, not runs.log. Lines about it go to stderr, so they
     # reach runs.log even when cmd_release silences stdout; a failure adds the log's last lines.
     local dlog
-    mkdir -p "$STATE/logs"
+    (umask 077; mkdir -p "$STATE/logs")
     dlog=$STATE/logs/$(date -u +%Y%m%dT%H%M%SZ)-${LOADED:-preprod}.preprod-deploy.log
+    (umask 077; : >> "$dlog")
     echo "preprod deploy output: $dlog" >&2
     bash -c "$(with_ref "$DEPLOY" "$name" "$sha")" >> "$dlog" 2>&1 || { log_tail "deploy command failed" "$dlog"; return 1; }
     if [ -n "$SEED" ]; then
@@ -175,28 +181,52 @@ cmd_status() {
 }
 
 cmd_deploy() {
-    local repo=$1 pr=$2 cur sha head branch key out why
+    local repo=$1 pr=$2 cur sha head branch key out why verdict
     if cur=$(holder) && [ "$cur" != "$repo $pr" ]; then
         echo "preprod busy: ${cur/ /#}"
         return 4
     fi
     load_repo "$repo" || return 3
     read -r head branch < <(gh pr view "$pr" --repo "$GH_REPO" --json headRefOid,headRefName -q '.headRefOid + " " + .headRefName')
-    [ -n "$head" ] && [ -n "$branch" ] || { echo "can't read $repo#$pr"; return 1; }
-    # What the validator approved (the item's reviewed_sha); a PR it never saw deploys at the head gh reports.
+    [[ $head =~ ^[0-9a-f]{40}$ && -n $branch ]] || { echo "can't read $repo#$pr"; return 1; }
     key=$(key_for_pr "$repo" "$pr")
-    sha=$([ -n "$key" ] && "${Q[@]}" get "$key" reviewed_sha 2>/dev/null)
-    sha=${sha:-$head}
-    printf '%s\t%s\t%s\t%s\n' "$repo" "$pr" "$sha" "$(date -u +%FT%TZ)" > "$LOCK"
+    if [ -n "$key" ]; then
+        sha=$("${Q[@]}" get "$key" reviewed_sha 2>/dev/null)
+        verdict=$("${Q[@]}" get "$key" review_verdict 2>/dev/null)
+        if ! [[ $sha =~ ^[0-9a-f]{40}$ && $verdict == approve ]]; then
+            echo "preprod: $repo#$pr has no approved commit; returning it to review"
+            "${Q[@]}" set "$key" status=awaiting-review
+            return 1
+        fi
+    else
+        sha=$head  # Explicit manual deploy: capture the current commit.
+    fi
+    if [[ -z $APP_DIR && $DEPLOY == *'{branch}'* && $DEPLOY != *'{sha}'* ]]; then
+        echo "preprod: $repo deploy command must accept {sha} when it resolves {branch}"
+        deploy_failed "$repo" "$pr" "deploy command resolves a branch without an expected commit"
+        return 1
+    fi
+    (umask 077; printf '%s\t%s\t%s\t%s\n' "$repo" "$pr" "$sha" "$(date -u +%FT%TZ)" > "$LOCK")
     out=$(mktemp)
     echo "deploying $repo#$pr: branch $branch at $sha"
-    deploy_ref branch "$branch" "$sha" | tee "$out"
-    if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+    if [ "$head" != "$sha" ]; then
+        echo "preprod: $branch moved since it was approved ($sha → $head)" | tee "$out"
+        false
+    else
+        deploy_ref branch "$branch" "$sha" | tee "$out"
+        [ "${PIPESTATUS[0]}" -eq 0 ]
+    fi
+    if [ "$?" -ne 0 ]; then
         why=$(grep -m1 -o -e '^health failed: [^ ]* returned [0-9]*' -e '^preprod: .*' "$out")
         rm -f "$out"
         echo "deploy of $repo#$pr failed; restoring $BASE"
         cmd_release "$repo"
-        deploy_failed "$repo" "$pr" "${why:-the deploy command failed}"
+        if [ -n "$key" ] && [[ $why == preprod:*" moved since it was approved "* ]]; then
+            "${Q[@]}" unset "$key" reviewed_sha review_verdict review_summary review_attempts preprod_verdict preprod_attempts
+            "${Q[@]}" set "$key" status=awaiting-review
+        else
+            deploy_failed "$repo" "$pr" "${why:-the deploy command failed}"
+        fi
         return 1
     fi
     rm -f "$out"

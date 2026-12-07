@@ -609,7 +609,7 @@ def test_preprod_branch_moved_since_approval_fails_and_restores_base(preprod, tm
     moved = pr_commit(preprod, origin, tmp_path, "strelitzia", "pushed after review")  # gh now reports this head
     state = tmp_path / "state"
     state.mkdir(exist_ok=True)
-    items = {"strelitzia/a": {"repo": "strelitzia", "status": "awaiting-preprod", "pr": 7, "reviewed_sha": approved,
+    items = {"strelitzia/a": {"repo": "strelitzia", "status": "awaiting-preprod", "pr": 7, "reviewed_sha": approved, "review_verdict": "approve",
                               "updated": "2026-10-19T01:00:00+00:00"}}
     (state / "queue.json").write_text(json.dumps({"paused_until": None, "items": items}))
     out = preprod("cmd_deploy strelitzia 7")
@@ -618,7 +618,7 @@ def test_preprod_branch_moved_since_approval_fails_and_restores_base(preprod, tm
     assert "deploy of strelitzia#7 failed; restoring trunk" in out.stdout
     assert "deploy feature" not in preprod.log() and f"deploy trunk {base}" in preprod.log()
     item = json.loads((state / "queue.json").read_text())["items"]["strelitzia/a"]
-    assert item["status"] == "blocked" and item["deploy_failed"].startswith("preprod: feature moved since it was approved")
+    assert item["status"] == "awaiting-review" and "reviewed_sha" not in item
     assert not preprod.lock.exists()
 
 
@@ -627,7 +627,7 @@ def test_preprod_deploys_the_approved_sha_of_the_item(preprod, tmp_path):
     approved = pr_commit(preprod, origin, tmp_path, "strelitzia")
     state = tmp_path / "state"
     state.mkdir(exist_ok=True)
-    items = {"strelitzia/a": {"repo": "strelitzia", "status": "awaiting-preprod", "pr": 7, "reviewed_sha": approved,
+    items = {"strelitzia/a": {"repo": "strelitzia", "status": "awaiting-preprod", "pr": 7, "reviewed_sha": approved, "review_verdict": "approve",
                               "updated": "2026-10-19T01:00:00+00:00"}}
     (state / "queue.json").write_text(json.dumps({"paused_until": None, "items": items}))
     out = preprod("cmd_deploy strelitzia 7")
@@ -635,8 +635,16 @@ def test_preprod_deploys_the_approved_sha_of_the_item(preprod, tmp_path):
     assert f"deploy feature {approved}" in preprod.log() and preprod.lock.read_text().startswith(f"strelitzia\t7\t{approved}\t")
 
 
+def test_preprod_refuses_branch_resolver_without_a_commit_argument(preprod):
+    preprod.config("engineerfamily", "echo deploy {branch} >> LOG")
+    result = preprod("cmd_deploy engineerfamily 7")
+    assert result.returncode == 1
+    assert "must accept {sha}" in result.stdout
+    assert "deploy feature" not in preprod.log() and not preprod.lock.exists()
+
+
 def test_preprod_refuses_a_branch_name_with_shell_characters(preprod, tmp_path):
-    origin = preprod.config("strelitzia", "echo deploy {branch} >> LOG")
+    origin = preprod.config("strelitzia", "echo deploy {branch} {sha} >> LOG")
     sha = preprod.git("-C", str(origin), "rev-parse", "HEAD")
     (tmp_path / "strelitzia-pr").write_text(f"{sha} x;touch${{IFS}}pwned\n")
     out = preprod("cmd_deploy strelitzia 7")
@@ -705,6 +713,11 @@ def test_preprod_tick_picks_oldest_across_repos(preprod, tmp_path):
         "strelitzia/a": {"repo": "strelitzia", "status": "awaiting-preprod", "pr": 3, "updated": "2026-10-19T02:00:00+00:00"},
         "engineerfamily/b": {"repo": "engineerfamily", "status": "awaiting-preprod", "pr": 5, "updated": "2026-10-19T01:00:00+00:00"},
     }
+    for item in items.values():
+        origin = tmp_path / f"{item['repo']}-origin"
+        if origin.exists():
+            item["reviewed_sha"] = preprod.git("-C", str(origin), "rev-parse", "feature")
+            item["review_verdict"] = "approve"
     (state / "queue.json").write_text(json.dumps({"paused_until": None, "items": items}))
     out = preprod("cmd_tick")
     assert "engineerfamily#5 deployed to preprod" in out.stdout, out.stdout + out.stderr
@@ -722,6 +735,11 @@ def test_preprod_tick_while_held_deploys_only_the_holder(preprod, tmp_path, held
         "strelitzia/a": {"repo": "strelitzia", "status": "awaiting-preprod", "pr": 4, "updated": "2026-10-19T01:00:00+00:00"},
         "engineerfamily/b": {"repo": "engineerfamily", "status": "awaiting-preprod", "pr": 5, "updated": "2026-10-19T02:00:00+00:00"},
     }
+    for item in items.values():
+        origin = tmp_path / f"{item['repo']}-origin"
+        if origin.exists():
+            item["reviewed_sha"] = preprod.git("-C", str(origin), "rev-parse", "feature")
+            item["review_verdict"] = "approve"
     (state / "queue.json").write_text(json.dumps({"paused_until": None, "items": items}))
     out = preprod("cmd_tick")
     assert ("engineerfamily#5 deployed to preprod" in out.stdout) == deployed, out.stdout + out.stderr
@@ -741,6 +759,11 @@ def test_preprod_failed_deploy_blocks_and_is_not_retried(preprod, tmp_path, depl
     state.mkdir(exist_ok=True)
     items = {"engineerfamily/b": {"repo": "engineerfamily", "status": "awaiting-preprod", "pr": 5,
                                   "updated": "2026-10-19T01:00:00+00:00"}}
+    for item in items.values():
+        origin = tmp_path / f"{item['repo']}-origin"
+        if origin.exists():
+            item["reviewed_sha"] = preprod.git("-C", str(origin), "rev-parse", "feature")
+            item["review_verdict"] = "approve"
     (state / "queue.json").write_text(json.dumps({"paused_until": None, "items": items}))
     stub = f"health_check() {{ {health}; }}; "
     out = preprod(stub + "cmd_tick", stub_health=False)
@@ -761,6 +784,11 @@ def test_preprod_successful_deploy_clears_deploy_failed(preprod, tmp_path):
     state.mkdir(exist_ok=True)
     items = {"engineerfamily/b": {"repo": "engineerfamily", "status": "awaiting-preprod", "pr": 5, "deploy_failed": "x",
                                   "updated": "2026-10-19T01:00:00+00:00"}}
+    for item in items.values():
+        origin = tmp_path / f"{item['repo']}-origin"
+        if origin.exists():
+            item["reviewed_sha"] = preprod.git("-C", str(origin), "rev-parse", "feature")
+            item["review_verdict"] = "approve"
     (state / "queue.json").write_text(json.dumps({"paused_until": None, "items": items}))
     out = preprod("cmd_tick")
     assert "engineerfamily#5 deployed to preprod" in out.stdout, out.stdout + out.stderr

@@ -10,7 +10,7 @@ This is a scoped re-review, not a full review. Don't run `/code-review`.
 
 Steps:
 1. Read the plan's Goal, and the previous findings above.
-2. Read the fix: `git diff {since_sha}..HEAD`. Use `gh pr diff {pr} --repo {repo}` only for context around a finding.
+2. Read the fix: `git diff {since_sha}..HEAD`. Read the checked-out files for context around a finding.
 3. Run the repo's full validation: `{validate_full}`. Note each failing step.
 4. For each previous finding, say whether it is fixed or not, with file:line.
 5. Check only the fix diff for real defects: a bug, a failing check, a test weakened to pass, or something the plan requires

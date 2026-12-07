@@ -1,9 +1,9 @@
 # agent-runner
 
-The unattended build runner and VPS upkeep for SiddharthEngineer's repos (Strelitzia, engineerfamily, and this one). A
-deterministic manager (`run.sh`, bash and Python, no Claude on a normal tick) picks queued plans, starts a Claude implementer in a
-worktree, gates the PR, and merges it or sends it to preprod. Prod is never deployed by the runner. This repo's issues are also
-the agent inbox. Design: [agents/plans/shared-agent-runner.md](agents/plans/shared-agent-runner.md).
+Agent Runner implements queued plans and maintains the VPS for the Engineer Family site repos. It runs Claude in
+VPS worktrees, validates changes and merges reviewed PRs after green CI. Browser QC runs interactively on tagged
+release batches. The owner deploys production. This repository also hosts the agent inbox.
+[Runner design](agents/plans/shared-agent-runner.md)
 
 ## Install and rollback (you)
 One copy is installed on the VPS, and cron and every repo call it, so runner changes go live only when you install a tag:
@@ -95,11 +95,8 @@ until S2 deletes it.
   line names them. A probe with no 7-day window skips the weekly rules; if the usage can't be read, or a setting is bad, that
   tick is skipped. `agent-runner usage status` shows both windows, every rule's verdict and which one holds the queue,
   with the same env file cron reads. The gate only gates starts: a run already going finishes even if it pushes usage past a limit.
-- Merging: `low` plans that pass `gate.py` merge after green CI; the rest get a validator review, then preprod checks
-  if the repo has `[preprod]`. A `low` PR whose CI is red or times out, whose repo reports no CI checks at all, or whose
-  merge fails stays open, labelled `ci-failed`; the item is `blocked` and you get a notice with the PR link. Nothing
-  merges without checks. A PR that conflicts with its base is never reported as "no CI checks" (GitHub runs no CI on it):
-  the notice and PR comment say "conflicts with main in <files>" (see Conflicts).
+- Merging: a validator reviews each runner PR. Approval and green CI allow the runner to merge the reviewed head.
+  CI or merge failures leave the PR open for resolution. The browser checks run separately on the release batch.
 - Conflicts: before the gate, and before every CI wait, the runner asks GitHub whether the PR conflicts with its base
   (`gh pr view --json mergeable`; `UNKNOWN` is polled for a minute, then treated as not conflicting). If it does, the runner
   merges `origin/<base>` into the PR branch (a merge, never a rebase or a forced push); a clean merge is pushed and CI runs on the
@@ -109,18 +106,13 @@ until S2 deletes it.
   Claude run. The PR then goes through the gate (and review) again. A conflict round uses no attempt, but an item gets at most
   2 (`AGENT_MAX_CONFLICT_ROUNDS`); the next conflict blocks it with a notice. No `ci-failed` label for a conflict, and a PR
   sent back from preprod releases the preprod lock.
-- CI fallback: green CI is `gh pr checks --watch` first (it also sees non-Actions checks). When the token can't read the
-  check rollup ("Resource not accessible", as on agent-runner), the runner watches the Actions runs of the PR head instead
-  (`gh run list --commit <sha>`, then `gh run watch --exit-status` each): all green merges, one red is "CI is red", and no
-  run within 30 min (`AGENT_CI_WAIT`, seconds) is "no CI checks".
-- Preprod follows each merge: after any merge (low, or after the validator), a repo with `[preprod]` gets
-  `preprod.sh release <repo>`, so preprod runs the new tag (or base), unless another PR holds the lock (its release puts the base back
-  later). One `runs.log` line either way; a failed redeploy sends a notice and leaves the item `done`.
-- Failed preprod deploy: when a PR's deploy or its health checks fail, preprod goes back on the base and the item is
-  `blocked` (`deploy_failed` says why), with one notice. Tick doesn't retry it; re-queue with
-  `agent-runner queue set <key> status=awaiting-preprod`.
-- Hand merges: before the review or preprod stage acts on an item, the runner reads its PR's state. Merged by hand → `done`
-  ("merged by hand"), preprod put on the base; closed → `cancelled` (preprod released if it held it). No validator run.
+- CI and merge are pinned to the validated or reviewed commit. The runner queries that commit's GitHub check rollup,
+  including non-Actions checks. If the token cannot read the rollup, it watches Actions runs for the same SHA
+  (`gh run list --commit <sha>`, then `gh run watch --exit-status`). A missing check or failed check blocks the merge.
+  The PR must still match the approved commit, same-repository `agent/<slug>` branch and configured base. A changed head goes
+  back through review. GitHub receives the approved SHA as the required merge head.
+- Hand merges: before review, the runner reads the PR state. A PR merged by hand is marked `done`; a closed PR
+  is marked `cancelled`. Legacy per-PR preprod mode also refreshes the deployment after merges.
 - After each run the Docker build cache is pruned down to `AGENT_BUILD_CACHE_KEEP` (default `3GB`), so a long chain can't fill the disk.
 - Each run is killed after `AGENT_MAX_RUNTIME` (3h). A `flock` allows one Claude run at a time, whatever the repo or role.
 - Context cap: runs auto-compact at 200k tokens (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`; override with `AGENT_COMPACT_WINDOW`).
@@ -135,16 +127,16 @@ until S2 deletes it.
   (60 min, 120 turns, [prompts/resolve.md](prompts/resolve.md), the repo's implementer settings) in its worktree
   (`worktrees/<repo>/<slug>`, or `agent/<slug>` from origin), with its logs, last result and the failed CI log. It classifies
   the cause (`transient` | `fixed-elsewhere` | `plan-problem` | `code-problem` | `environment`) and either fixes the PR
-  (a `Resolver:` commit, one PR comment), re-queues it, or gives up. `fixed` (and `validate.full` passes): a `low` item merges
-  after green CI; a `review` item, or one stopped at review or preprod, goes back to the validator. `requeue`: fresh attempts
+  (a `Resolver:` commit, one PR comment), re-queues it, or gives up. `fixed` (and `validate.full` passes) sends the fix to
+  the validator. Legacy mode can merge low-tier fixes after CI. `requeue`: fresh attempts
   and a note (a block at review or preprod goes back to the validator instead). Anything else (give-up, no result, a failed validation, the timeout, no PR): `blocked`, with one notice carrying
   its diagnosis. The item gets `resolve_tried=1`, so a second block goes straight to you. Config blocks (repo not registered,
   no or refused `runner.toml`, plan not on the base) skip it. Turn it off with `AGENT_RESOLVE=0` (the old `AGENT_TRIAGE=0`
   still works) in `~/.config/agent-runner/env`. Its log is `logs/<time>-<repo>-<slug>.resolve.log`, its result
   `results/<repo>/<slug>.resolve.json`, the CI log it read `results/<repo>/<slug>.ci-failed.log`.
 
-## Preprod (`preprod.sh`)
-Preprod is one environment for every repo (the `engineerfamily-preprod` compose project also builds Strelitzia), so one PR from
+## Legacy per-PR preprod (`preprod.sh`)
+For the active workflow, see [browser QC for a release batch](#browser-qc-for-a-release-batch). In legacy mode, preprod is one environment for every repo (the `engineerfamily-preprod` compose project also builds Strelitzia), so one PR from
 any repo holds it at a time:
 ```
 agent-runner preprod status                     # the holder; releases the lock when its PR was merged or closed
@@ -159,22 +151,18 @@ guard before anything runs:
 ```toml
 [preprod]
 app_dir = "/srv/Strelitzia-preprod"   # optional: the branch or tag is fetched and checked out here before deploy
-deploy = "make -C /srv/engineerfamily-preprod preprod-deploy ref={branch}"   # {branch}: the PR branch, or on release the tag or base
+deploy = "make -C /srv/engineerfamily-preprod preprod-deploy ref={branch} expected_sha={sha}"   # Verify the resolved ref matches the approved commit
 release = "make -C /srv/engineerfamily-preprod preprod-deploy ref={branch}" # optional; default: deploy again, on the tag or base
 seed = "…"                            # optional: runs after every deploy
 netrc_env = "PREPROD_NETRC"           # the repos/<repo>.env variable with the netrc for basic auth (the default)
 health = [{ url = "https://preprod.engineerfamily.net/", status = 200 },
           { url = "https://preprod.engineerfamily.net/strelitzia/dashboard/api/health", json_ok = true }]
 ```
-A preprod deploy always names a branch or a tag, never a bare sha. In `deploy` and `release`, `{branch}` is the PR's branch
-or, on a release, the base tip's newest `vX.Y.Z` tag (with `[release] tags = true`; no tag yet → the base branch, and one
-log line says so), and `{sha}` the commit it is at. Before deploying, the branch or tag is fetched (into `app_dir`, else
-the dev clone). A PR's tip must be the sha the validator approved (the item's `reviewed_sha`; a PR the validator never saw:
-the head GitHub reports): a branch pushed to after approval fails the deploy
-(`preprod: <branch> moved since it was approved (<sha> → <tip>)`), like a failed health check. A `/fix` comment sends it
-back for a re-review; `agent-runner queue unset <key> reviewed_sha` deploys the new head as it is. A command that fetches
-`{branch}` itself (no `app_dir`) fetches it again, a few seconds after the check. Branch names with anything but
-letters, digits and `._/-` are refused, since `{branch}` goes into a shell command.
+In `deploy` and `release`, `{branch}` is the PR branch or the base branch or tag when resetting preprod. `{sha}` is the commit
+the runner expects. For queued work, the branch tip must match the validator-approved `reviewed_sha`. If it changes, the
+runner sends the PR back to review. A manual deploy of an untracked PR captures the SHA GitHub reports. The runner
+checks out the approved SHA when `app_dir` is set. A deploy command that resolves a branch itself must accept and verify
+`{sha}` before deploying. Update such deploy commands on preprod before installing this runner release.
 Health checks go through Cloudflare with the netrc, so they prove the public host routes to the right nginx. Each URL gets
 6 tries, 10 s apart; a failure prints the URL, the HTTP code and at most 300 characters of the body, and the deploy is rolled back.
 The deploy and seed commands' output (docker build logs) goes to `logs/<time>-<repo>.preprod-deploy.log` in the state
@@ -186,18 +174,18 @@ Every 5 minutes, for every registered repo, with at most one Claude run at a tim
 1. **Upkeep:** inbox replies (`inbox.py poll`), closing the notices of items that are `done` or `cancelled`
    (`inbox.py sweep`), queue intake for opted-in repos (`intake.py scan`, before the next-item pick so a plan pushed now
    can start this tick), your `/fix` PR comments (`prcomments.py scan`, see Day to day), tags for merged PRs
-   (`versions.py sync`), and the global preprod lock (`preprod.sh tick`).
+   (`versions.py sync`).
 2. **Health gate:** while `health.py gate` says disk is critical, no Claude run starts (upkeep above still ran). Then the
-   first stage with work runs, and the tick ends: the preprod stage (`on-preprod`), the review stage (`awaiting-review`),
-   the resolve stage (`awaiting-resolve`, see Limits, Resolver).
+   first stage with work runs, and the tick ends. Review (`awaiting-review`) has priority over the resolver
+   (`awaiting-resolve`, see Limits, Resolver).
 3. **Next item:** `buildqueue.py next` gives a due `<repo>/<slug>`; then the usage gate.
 4. **The repo:** `AGENT_REPO` from `~/.config/agent-runner/repos/<repo>.env`. Its `agents/runner.toml` and the plan are read from
    `origin/<base>`; a missing plan, a missing config or one the prod guard refuses blocks the item with a notice.
 5. **Implementer:** `/implement <plans>/<slug>.md --unattended` in `worktrees/<repo>/<slug>` on `agent/<slug>`, with the worktree's
    `agents/settings/implement.json` and `agents/mcp.json` (or `scripts/agent/settings.json`/`mcp.json` for a repo not yet on that layout).
-6. **Merge or review:** the repo's `validate.full` again, `gate.py --config`, then `low` + green CI → `gh pr merge --<merge>`
-   (`rebase`, `merge` or `squash`, from the config). A `review` tier goes to `awaiting-review` for the validator; a `low` PR
-   whose CI isn't green gets `awaiting-preprod` and waits for you.
+6. **Merge or review:** run the repo's `validate.full` against the PR head checkout, then use `gate.py --config` with
+   the plan and config from the base branch. A valid gate result sends the PR to `awaiting-review`. A gate error or
+   failed CI prevents the merge. Legacy mode allows low-tier PRs to merge directly after validation and green CI.
 
 **Cost lines.** After every Claude run (implementer, review, re-review, preprod, resolve) `usage.py cost` reads the last result
 line of that run's log (`--output-format json`) and adds one line to `runs.log`:
@@ -207,8 +195,7 @@ timeout, adds none). Claude reports a resumed session's cost since it began (`to
 earlier `total_usd` of the same session: a fix round shows its own cost, not the first run's too.
 `agent-runner usage report --days 7` sums them.
 
-**Item lifecycle:** `queued → running → done` for `low` plans; `running → awaiting-review → (validator) → awaiting-preprod →
-on-preprod → done` for `review` plans (a repo with no `[preprod]` merges straight after the validator approves). Also
+**Item lifecycle:** `queued → running → awaiting-review → done`. Legacy mode also uses `awaiting-preprod` and `on-preprod`. Also
 `waiting-answer` (a question in the inbox), `awaiting-resolve` (the resolver's one try, then back on track or `blocked`),
 `blocked` and `cancelled`. A PR that conflicts with its base goes back to `queued`
 for a conflict round, from any stage (see Limits, Conflicts).
@@ -222,7 +209,7 @@ fresh-context Opus run (1 h at most; `AGENT_REVIEW_MODEL` overrides the model) i
 never sees the implementer's session: its prompt ([prompts/review-pr.md](prompts/review-pr.md)) is the plan, the PR diff and the
 repo's full validation. It runs `/code-review medium`, posts one `gh pr review --comment` (GitHub won't let the runner's account
 approve its own PR) and writes `results/<repo>/<slug>.review.json` (`approve | changes | blocked`, a summary, findings).
-- `approve` → `awaiting-preprod`, or merged after green CI when the repo has no preprod.
+- `approve` → merged after green CI. Legacy preprod mode may hold the PR for browser validation before merge.
 - `changes` → a **fix round**: re-queued for the implementer with the review as a note ("Review validator, round N/3"),
   resuming its session, and the run is told to fix exactly those findings. It uses no attempt (only a failed fix run does). An
   item gets 3 fix rounds (`AGENT_MAX_FIX_ROUNDS`), shared with the preprod stage; after that, or when the validator's
@@ -236,50 +223,35 @@ touch (unless validation fails), posts one "Re-review (round N of 3)" review and
 The first review, a force-pushed head (no longer a descendant of `reviewed_sha`) and a conflict round get the full Opus
 review. `runs.log` says `validator (review, opus)` or `validator (re-review, round N/3, sonnet)`.
 Every `**Runs:** unattended` task must be `✅`, except one that can only run against preprod and is `⏭️ skipped` for that
-reason: the PR reaches preprod only after this review approves, so the review notes it as "left for the preprod stage". Plans
-put such checks in their Human test steps, which the preprod validator runs.
-**Validator, preprod stage.** Once an approved `review` PR is `on-preprod` (`preprod.sh tick` deployed it), the next tick runs
-one Sonnet validator (45 min at most) with [prompts/preprod-check.md](prompts/preprod-check.md). It works through the plan's
-Human test steps on the public preprod host: `curl` with the repo's netrc, and the Playwright MCP, whose browser gets the
-basic-auth credentials and, if `~/.config/agent-runner/preprod-storage-state.json` exists, the dev test account's session
-(ROADMAP AM3). Both go in a 0600 temp config (`mcp_config.py`) that is deleted after the run. It never signs in itself and never
-types a password. It reads text first: `curl` for anything an HTTP response proves, and in the browser `browser_snapshot` (the
-accessibility tree) to read pages and find elements; it takes a screenshot only for a step about how something looks, at most
-once per step and not full-page unless the step needs it, so images don't fill its context. Steps that need your own account, prod, email, money, a device, or a sign-in it doesn't have are
-"left for you". It comments a checklist on the PR and writes `results/<repo>/<slug>.preprod.json`.
-- `approve` → merged after green CI, preprod on the new base branch, and one notice "`[<key>] merged; N steps left for you`"
-  listing the steps only you can do (left-for-you steps never block the merge).
-- `changes` → a fix round: the item re-queued for the implementer with the failed steps as a note ("Preprod validator,
-  round N/3"; no attempt used). The 3 rounds are shared with the review stage; out of rounds it is `blocked`, with a notice.
-- `blocked`, or no verdict twice → item `blocked`, notice.
-After `changes` or `blocked` the PR stays on preprod (the lock is held) so you can look at it, and the notice says so. The lock
-frees itself when the PR is merged or closed, or when the fixed PR is deployed again; `agent-runner preprod release <repo>`
-frees it by hand. Until then other PRs wait for preprod.
-**The signed-in session (ROADMAP AM3).** Do this after engineerfamily E2 (preprod-open) is on preprod, so no basic-auth
-prompt sits in front of Google's sign-in. Redo it when the session expires: 30 days after sign-in, not rolling.
-1. On your laptop (it needs a screen), with Node installed:
-   `npx playwright@1 open --channel chrome --save-storage=state.json https://preprod.engineerfamily.net/`.
-   A Chrome window opens. Click **Sign in** (top right) and sign in as the dev test account, never your own. Open
-   `/strelitzia/dashboard/` and check the seeded jobs show. Close the window: Playwright writes `state.json` as it closes.
-2. If Google refuses the sign-in in that window ("This browser or app may not be secure"), copy the cookie by hand instead:
-   in a Chrome profile that only holds the test account, sign in on `https://preprod.engineerfamily.net/`, then DevTools →
-   Application → Cookies → `https://preprod.engineerfamily.net` → copy the **Value** of `ef_session`. On the VPS run the
-   snippet below and paste the value at the prompt (it isn't echoed). It writes the storage-state file directly, so skip step 3.
-   ```bash
-   read -rsp 'ef_session value: ' EF; echo
-   EF=$EF python3 -c 'import json,os,time; p=os.path.expanduser("~/.config/agent-runner/preprod-storage-state.json"); fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600); os.write(fd,json.dumps({"cookies":[{"name":"ef_session","value":os.environ["EF"],"domain":"preprod.engineerfamily.net","path":"/","expires":int(time.time())+29*86400,"httpOnly":True,"secure":True,"sameSite":"Lax"}],"origins":[]}).encode()); os.close(fd)'
-   unset EF
-   ```
-3. Copy it to the VPS and lock it down, then delete the laptop copy:
-   `scp state.json <vps>:~/.config/agent-runner/preprod-storage-state.json && ssh <vps> chmod 600 ~/.config/agent-runner/preprod-storage-state.json && rm state.json`.
-4. Check on the VPS: `curl -s -b "ef_session=$(python3 -c 'import json,os; print(next(c["value"] for c in json.load(open(os.path.expanduser("~/.config/agent-runner/preprod-storage-state.json")))["cookies"] if c["name"]=="ef_session"))')" https://preprod.engineerfamily.net/auth/me`
-   → JSON with `"signed_in": true` and the test account's email.
-Without the file the validator still runs and leaves signed-in steps to you. The netrc stays harmless once preprod has no
-basic auth (curl and Playwright only send it when challenged).
+reason. The review notes the deferred checks for the release batch. Plans put those checks in their Human test steps.
+### Browser QC for a release batch
 
-Its permissions ([settings/validate.json](settings/validate.json), or the repo's `agents/settings/validate.json`) allow reading,
-the validate commands, `gh pr diff/view/checks` and `gh pr review --comment`, and writing only its result file. They deny
-edits, commits, pushes, merges, `make`, `docker compose` and `sudo`. Its log is `logs/<time>-<repo>-<slug>.review.log`.
+Develop and build on the VPS. Run browser checks interactively from the laptop or desktop using
+[engineerfamily-browser-qc](skills/engineerfamily-browser-qc/SKILL.md). Copy the skill folder into the local
+agent's skills directory (for example `~/.claude/skills/` for Claude Code or `~/.agents/skills/` for Codex),
+or provide the skill file directly to the local chat. The device opens preprod in its own browser session.
+
+After PRs merge, package any intended child pin bumps in an Engineer Family release tag. One tag can cover several PRs
+across the site and its child apps. Use the VPS helper to start preprod on that tag and its production pins. Keep the
+terminal open during checks. Press Enter when finished and verify teardown succeeded. Pass the tag, deployed commits and
+included PRs to your browser agent. Owner-requested QC approval applies to the tested tag, and the owner releases it
+with the explicit tag. If an issue is found, fix it on the VPS, then stage and test the updated batch.
+
+```bash
+~/src/agent-runner/scripts/browser-qc-session.sh vX.Y.Z
+```
+
+During cutover, the owner releases and installs the updated runner, removes any non-site registrations from
+`~/.config/agent-runner/repos/` (currently `agent-runner.env`), and stops any old preprod deployment with
+`make -C ~/src/engineerfamily preprod-down`. Review the existing queue before removing registrations and cancel or
+finish those items. Keep the site registrations for `engineerfamily`, `strelitzia`, `wordle` and `xmas-gifts`. Maintain and release the runner manually. Pending items in the old
+`awaiting-preprod` and `on-preprod` stages go back through code review. Resolve previously blocked items explicitly.
+Once legacy operation is retired, the owner can discard the obsolete preprod lock, storage-state and netrc files
+if they are unused elsewhere. Skip the legacy `agent-runner preprod` commands during a batch session.
+
+For installations that still use per-PR browser validation, set `AGENT_LEGACY_PREPROD=1` in the runner environment.
+That mode runs the single-occupant preprod queue and headless validator. It uses
+[preprod-check.md](prompts/preprod-check.md) and queues a fix round or holds the PR when preprod validation fails.
 
 **Dry run:** `AGENT_DRY_RUN=1 agent-runner run` logs each decision to `runs.log` ("dry run: would run claude for
 engineerfamily/x in …", "dry run: nothing due") and exits before the inbox poll, preprod, `claude`, merges and queue changes.
@@ -295,17 +267,11 @@ Every PR the runner builds, in every registered repo, starts with a status block
 **Runner status:** 🔁 Validator review: asked for changes (…); implementer re-run queued, fix round 1/3 · updated 2026-10-22 16:40 UTC
 1. ✅ Implementer opened the PR, 7 Human test steps
 2. 🔁 Validator reviews the code: asked for changes: …
-3. ⏳ Runner deploys the branch to preprod
-4. ⏳ Second validator runs the Human test steps on preprod and posts a checklist
-5. ⏳ Merge, preprod back on main; steps it couldn't do come to you as a "merged; N steps left for you" issue
+3. ⏳ Merge to main
 <!-- /agent-runner:status -->
 ```
 
-- **Stages:** the implementer's PR, the validator's review, the preprod deploy, the preprod check (linking the validator's
-  checklist comment), the merge (linking the "steps left for you" issue).
-- **Marks:** ✅ done · 🔁 in progress or re-running · ⏳ not reached · ❌ failed (with why) · ⏸ blocked or waiting for you
-  (with the inbox issue) · ➖ skipped (`low` tier merges on green CI, so 2-4; a repo without `[preprod]`, 3-4).
-  Stage 1 warns "⚠️ no Human test steps" in a repo with preprod when the PR body has none.
+The status block shows implementation, review and merge. Legacy mode also shows per-PR preprod stages.
 - **First line** says where it is now, so the PR list preview tells the story.
 - **Refresh:** `run.sh` updates it right after each transition (`prstatus.py update <key>`) and every tick
   (`prstatus.py sync`: every item with a PR that isn't cancelled, and a `done` item until its final block is written, up

@@ -9,10 +9,10 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def test_prompt_formats_with_every_placeholder():
     template = (ROOT / "prompts/review-pr.md").read_text()
-    assert set(re.findall(r"(?<!\{)\{(\w+)\}(?!\})", template)) == {"repo", "pr", "plan_path", "result_file", "validate_full"}
+    assert set(re.findall(r"(?<!\{)\{(\w+)\}(?!\})", template)) == {"repo", "pr", "plan_path", "result_file", "validate_full", "base_sha"}
     text = template.format(repo="o/r", pr=9, plan_path="agents/plans/x.md", result_file="/s/x.review.json",
-                           validate_full="scripts/validate.sh --full")
-    assert "gh pr diff 9 --repo o/r" in text and "/s/x.review.json" in text and "scripts/validate.sh --full" in text
+                           validate_full="scripts/validate.sh --full", base_sha="abc123")
+    assert "git diff abc123..HEAD" in text and "/s/x.review.json" in text and "scripts/validate.sh --full" in text
     assert '{"verdict": "approve"' in text
     assert "{" + "repo" + "}" not in text
 

@@ -67,7 +67,7 @@ def issue_link(issue) -> str:
 
 
 def render(item: dict, *, has_preprod: bool, human_steps: int, now: datetime, base: str = "main",
-           released: str = "") -> str:
+           released: str = "", batch_qc: bool = False) -> str:
     """The status block for one queue item (no network). `released`: the tag with the merge commit (`release_tag`)."""
     max_attempts = buildqueue.MAX_ATTEMPTS
     status = item.get("status", "")
@@ -95,16 +95,16 @@ def render(item: dict, *, has_preprod: bool, human_steps: int, now: datetime, ba
         "Second validator runs the Human test steps on preprod and posts a checklist",
         f'Merge, preprod back on {base}; steps it couldn\'t do come to you as a "merged; N steps left for you" issue',
     ]
-    if not has_preprod:
+    if not has_preprod or batch_qc:
         texts[4] = f"Merge to {base}"
     stages: list[list[str]] = [[DONE, steps], *([WAIT, ""] for _ in range(4))]
-    if tier == "low":
+    if tier == "low" and not batch_qc:
         for i in (1, 2, 3):
             stages[i] = [SKIP, "`low` tier merges on green CI"]
     elif not has_preprod:
         for i in (2, 3):
             stages[i] = [SKIP, "no `[preprod]` in this repo"]
-    reviewed = tier == "review" and rv == "approve"
+    reviewed = rv == "approve"
     if reviewed:
         stages[1] = [DONE, "approved"]
 
@@ -129,7 +129,7 @@ def render(item: dict, *, has_preprod: bool, human_steps: int, now: datetime, ba
             return 1
         if rerun:  # `changes` out of attempts (run.sh clears `rerun` when the implementer itself is blocked)
             return 3 if rerun == "preprod" else 1
-        if (rv == "approve" and not has_preprod) or (tier == "low" and "not merged" in summary):
+        if (rv == "approve" and (not has_preprod or batch_qc)) or (tier == "low" and "not merged" in summary):
             return 4
         return 0
 
@@ -137,8 +137,8 @@ def render(item: dict, *, has_preprod: bool, human_steps: int, now: datetime, ba
                                 notes[-1] if notes else "")
     if status == "done":
         hand = bool(re.fullmatch(r"PR #\d+ merged by hand", summary))  # closed_by_hand's summary
-        if tier == "review" and not hand:
-            if has_preprod:
+        if (reviewed or (tier == "review" and not batch_qc)) and not hand:
+            if has_preprod and not batch_qc:
                 checked()
             else:
                 stages[1] = [DONE, "approved"]
@@ -222,7 +222,10 @@ def render(item: dict, *, has_preprod: bool, human_steps: int, now: datetime, ba
             stages[at] = [HOLD, detail]
             head = f"{HOLD} {NAMES[at]}: {detail}"
     lines = [START, f"**Runner status:** {head} · updated {now.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC"]
-    for n, ((mark, detail), text) in enumerate(zip(stages, texts), 1):
+    visible = (0, 1, 4) if batch_qc else range(len(stages))
+    for n, idx in enumerate(visible, 1):
+        mark, detail = stages[idx]
+        text = texts[idx]
         sep = ", " if n == 1 else ": "  # "opened the PR, 7 Human test steps"
         lines.append(f"{n}. {mark} {text}" + (sep + detail if detail else ""))
     lines.append(END)
@@ -288,7 +291,10 @@ def refresh(key: str, it: dict, *, dry_run: bool) -> bool:
     tagging = cfg.release is not None and cfg.release.tags and it.get("status") == "done"
     released = release_tag(repo, (view.get("mergeCommit") or {}).get("oid", "")) if tagging else ""
     final = not tagging or bool(released)
-    block = render(it, has_preprod=cfg.preprod is not None, human_steps=human_steps(BLOCK_RE.sub("", body)),
+    legacy_history = (it.get("status") in ("awaiting-preprod", "on-preprod")
+                      or it.get("preprod_verdict") or it.get("deploy_failed") or it.get("rerun") == "preprod")
+    batch_qc = os.environ.get("AGENT_LEGACY_PREPROD") != "1" and not legacy_history
+    block = render(it, batch_qc=batch_qc, has_preprod=cfg.preprod is not None, human_steps=human_steps(BLOCK_RE.sub("", body)),
                    now=buildqueue.now(), base=cfg.repo.base, released=released)
     old = BLOCK_RE.search(body)
     if old and same(old.group(0), block):
