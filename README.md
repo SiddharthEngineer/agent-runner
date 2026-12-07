@@ -413,6 +413,19 @@ A plan pushed to a repo's base branch (from a Claude cloud session, the GitHub w
   plan a follow-up instead. It uses no fix round and no attempt, and it unblocks an item whose rounds ran out. The comment
   must start with `/fix` at the very beginning. The fix then goes through the gate, a scoped re-review of your ask, and preprod.
 
+## Database backups to the desktop (`backups.py`)
+engineerfamily's VPS dumps its prod databases every night and keeps 3 nights (engineerfamily `agents/DEPLOY.md`,
+"Database backups"). The owner's Windows PC keeps the off-box copy in `D:\engineerfamily-backups`:
+
+    uv run -q --no-project --python 3.12 python backups.py pull --dest D:\engineerfamily-backups   # [--force]
+    uv run -q --no-project --python 3.12 python backups.py status --dest D:\engineerfamily-backups
+
+`pull` copies the VPS's newest set over SSH when the newest local set is a week old, checks its `SHA256SUMS`, and deletes
+local sets older than 8 weeks (never the newest). With a fresh set it does not connect, and while a pull is due it asks
+the VPS at most hourly, so a loop can call it every tick. A PC that is off copies nothing; the first call after a week
+catches up. It warns when the VPS's newest set is over 48 hours old (the timer stopped). Only the PC runs it: other
+coordinator hosts (the MacBook) never get `--dest`.
+
 ## Develop
 `scripts/validate.sh` (`bash -n`, `py_compile`, hermetic pytest via `uv`) runs locally and in CI (`.github/workflows/ci.yml`, once it is added: ROADMAP AM1a).
 Standard library only.

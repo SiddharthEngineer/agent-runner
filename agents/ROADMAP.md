@@ -58,6 +58,7 @@ Later plans cite the planned interfaces of earlier ones, and each has a Task 0 c
 | A35 | Browser QC for a tagged site release batch | [Browser QC workflow](../README.md#browser-qc-for-a-release-batch) | agent-runner, engineerfamily | Implemented in development | Owner rollout pending |
 | A36 | QC loop, part 1: unattended preprod batch staging (`agent-runner qc open/close/status/stage/teardown`, shared lock, expiry, seed) | [qc-loop-1-stage](plans/done/qc-loop-1-stage.md) | agent-runner | ✅ | A35 |
 | A37 | QC loop, part 2: each tick stages the next tag, opens a `qc-ready` issue, reads the PC agent's report, tears down, counts rounds (at most 3) | [qc-loop-2-rounds](plans/done/qc-loop-2-rounds.md) | agent-runner | ✅ | A36 |
+| A38 | Weekly copy of engineerfamily's nightly DB backups to the PC's D: drive, 8 weeks kept (`backups.py`); hooked into the desktop coordinator once it lands | [backup-pull](plans/backup-pull.md) | agent-runner | 🔄 | engineerfamily E18 |
 
 ## Manual steps (you)
 
