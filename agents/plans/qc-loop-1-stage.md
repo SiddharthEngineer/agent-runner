@@ -63,7 +63,7 @@ and file mode 0600, all in a temp `AGENT_RUNNER_STATE` → passes.
 - `teardown` clears the batch.
 
 `bash -n scripts/browser-qc-session.sh` passes.
-**Status:** ✅ 2026-12-07
+**Status:** ✅ 2026-12-07 9f8cb2b
 
 ### Task 3: docs and the engineerfamily config keys
 **Runs:** unattended
@@ -73,7 +73,7 @@ and file mode 0600, all in a temp `AGENT_RUNNER_STATE` → passes.
 - List the owner steps: `QC_SEED_MEMBER` in `repos/engineerfamily.env`, a `[qc]` section in engineerfamily's runner.toml, and enabling `[intake]` in engineerfamily and xmas-gifts so QC fix plans queue themselves.
 - Add a `qc.py` row to the AGENTS.md map.
 **Validate:** `scripts/validate.sh` passes.
-**Status:** ❌
+**Status:** ✅ 2026-12-07
 
 ## Validation
 - `scripts/validate.sh` passes.
