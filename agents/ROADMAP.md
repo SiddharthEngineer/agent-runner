@@ -56,7 +56,7 @@ Later plans cite the planned interfaces of earlier ones, and each has a Task 0 c
 | A33 | Preprod deploys name a tag or a branch (a PR by its branch, checked against the approved sha; a merge by its newest tag); the runner stops opening pin PRs (prod pins move only with engineerfamily `make prod-release`, E15) | [runner-18-float-pins](plans/done/runner-18-float-pins.md) | agent-runner | ✅ | A29 |
 | A34 | VPS-triggered desktop QC | [Retired plan](plans/runner-19-desktop-qc.md) | agent-runner | Retired | Replaced by interactive release batch QC |
 | A35 | Browser QC for a tagged site release batch | [Browser QC workflow](../README.md#browser-qc-for-a-release-batch) | agent-runner, engineerfamily | Implemented in development | Owner rollout pending |
-| A36 | QC loop, part 1: unattended preprod batch staging (`agent-runner qc open/close/status/stage/teardown`, shared lock, expiry, seed) | [qc-loop-1-stage](plans/qc-loop-1-stage.md) | agent-runner | ⏳ | A35 |
+| A36 | QC loop, part 1: unattended preprod batch staging (`agent-runner qc open/close/status/stage/teardown`, shared lock, expiry, seed) | [qc-loop-1-stage](plans/done/qc-loop-1-stage.md) | agent-runner | ✅ | A35 |
 | A37 | QC loop, part 2: each tick stages the next tag, opens a `qc-ready` issue, reads the PC agent's report, tears down, counts rounds (at most 3) | [qc-loop-2-rounds](plans/qc-loop-2-rounds.md) | agent-runner | ⏳ | A36 |
 
 ## Manual steps (you)

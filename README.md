@@ -242,7 +242,7 @@ with the explicit tag. If an issue is found, fix it on the VPS, then stage and t
 ~/src/agent-runner/scripts/browser-qc-session.sh vX.Y.Z
 ```
 
-**Agent staging is approved** (owner, 2026-12-07). Once the [qc-loop](agents/plans/qc-loop-1-stage.md) plans ship, the
+**Agent staging is approved** (owner, 2026-12-07). Once the [qc-loop](agents/plans/done/qc-loop-1-stage.md) plans ship, the
 owner opens a loop with `agent-runner qc open --repo engineerfamily --rounds 3`. From then until the loop closes, the
 runner stages each new batch on preprod and tears it down without a terminal. QC agents on the PC hand back through a
 `qc-ready` inbox issue, and fix plans queue through `[intake]` (on in engineerfamily and xmas-gifts). The interactive
