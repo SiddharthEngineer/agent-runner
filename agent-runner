@@ -19,7 +19,7 @@ usage: agent-runner <command> [args...]
   health   health.py       VPS health check and cleanup
   preprod  preprod.sh      preprod lock: deploy, status, release
   versions versions.py     tags and releases (repos with [release]): sync|promote|status <repo>
-  qc       qc.py           browser-QC loop: open|close|status (the owner's), stage|teardown (the runner's)
+  qc       qc.py           browser-QC loop: open|close|status (the owner's), stage|teardown|tick (the runner's)
   run      run.sh          the cron entry (manager)
   check-commands commands_diff.py   how the repos' PIV commands differ: check-commands <repo> <repo>...
   version                  the installed tag

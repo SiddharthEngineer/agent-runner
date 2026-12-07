@@ -1,5 +1,5 @@
 # Plan: QC loop, part 2: rounds, the `qc-ready` handoff and teardown
-**Status:** ❌ Not started
+**Status:** ✅ Done 2026-12-07
 **Risk:** review (new tick stage that starts preprod and opens issues)
 **Depends on:** qc-loop-1-stage
 **Queue:** no
@@ -9,7 +9,7 @@ While a QC loop is open, each runner tick moves it forward with no chat between 
 1. When the loop's repos have no build work left in flight and there's a tag newer than the last tested one, the runner
    stages that tag and opens a `qc-ready` inbox issue.
 2. A browser QC agent on the owner's PC (Codex or Claude, polling on a schedule) runs
-   [engineerfamily-browser-qc](../../skills/engineerfamily-browser-qc/SKILL.md) in loop mode. It posts the report on that
+   [engineerfamily-browser-qc](../../../skills/engineerfamily-browser-qc/SKILL.md) in loop mode. It posts the report on that
    issue, closes it, and pushes fix plans with `**Queue:** yes`.
 3. The runner tears preprod down, records the verdict, and builds the fix plans through intake as usual. The next tag starts the next round.
 
@@ -48,7 +48,7 @@ expiry and the skill path. It contains no addresses.
 `blocked` from staging (a held lock or a failed health check) notifies once and retries next tick without using a round.
 **Validate:** `pytest tests/test_qc.py -q` covers every branch above, with `gh`, `git` and `make` stubbed and a fake
 clock → passes.
-**Status:** ❌
+**Status:** ✅ 2026-12-07 (e0e3b1e)
 
 ### Task 2: wire it into the tick
 **Runs:** unattended
@@ -57,7 +57,7 @@ clock → passes.
 `[ -n "${AGENT_INBOX_REPO:-}" ] && python3 "$HERE/qc.py" tick >> "$STATE/runs.log" 2>&1 || true`.
 In a dry run, log `dry run: would tick the QC loop` instead.
 **Validate:** the `tests/test_run.py` dry-run test sees the new log line → passes.
-**Status:** ❌
+**Status:** ✅ 2026-12-07 (725402d)
 
 ### Task 3: PC-side setup docs
 **Runs:** unattended
@@ -72,7 +72,7 @@ In a dry run, log `dry run: would tick the QC loop` instead.
 
 Also explain cost: each round starts fresh from the skill, the issue and the PRs, not from earlier chat history.
 **Validate:** `scripts/validate.sh` passes.
-**Status:** ❌
+**Status:** ✅ 2026-12-07 (390cf46)
 
 ## Validation
 - `scripts/validate.sh` passes.
@@ -93,3 +93,12 @@ Also explain cost: each round starts fresh from the skill, the issue and the PRs
 3. One action per tick keeps each step visible in `runs.log` and easy to stop with `qc close`.
 4. Rounds count only batches that were actually staged, so infrastructure trouble doesn't use up the owner's rounds.
 5. Prod release stays the owner's: the loop ends in a notice, never a deploy.
+
+## Notes (implementation)
+- PRs in the `qc-ready` issue come from `git log --first-parent --format=%s <last tested tag>..<tag>`, keeping subjects
+  that name `#N`, instead of `git log --merges`: the sites squash-merge, so `--merges` would list nothing.
+- Children are the `repo = "Owner/Name"` entries of `components.toml`, as runner repo names (`Name` lower-cased). A child
+  without a registered clone still counts for "in flight" but has no newest tag.
+- An expired batch closes the loop (Goal: the loop ends on expiry); the owner opens a new one.
+- User `/fix` (2026-12-07): seed stdout and stderr are discarded (part 1 sent them to `qc/stage.log`, where `make`
+  echoed the member); a failed seed logs only a generic line. `test_seed_output_reaches_no_log` guards it.

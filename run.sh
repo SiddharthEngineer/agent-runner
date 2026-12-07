@@ -138,6 +138,7 @@ if [ -n "$DRY" ]; then
     else
         say "dry run: would poll the inbox and sync versions"
     fi
+    say "dry run: would tick the QC loop"
     python3 "$HERE/intake.py" scan --dry-run >> "$STATE/runs.log" 2>&1 || true  # writes nothing
     python3 "$HERE/prcomments.py" scan --dry-run >> "$STATE/runs.log" 2>&1 || true
 else
@@ -151,6 +152,8 @@ else
     for repo_file in "$HOME"/.config/agent-runner/repos/*.env; do
         [ -e "$repo_file" ] && versions_sync "$(basename "$repo_file" .env)"
     done
+    # The browser-QC loop (qc.py): after versions_sync, so a tag made this tick can be staged in the same tick.
+    [ -n "${AGENT_INBOX_REPO:-}" ] && python3 "$HERE/qc.py" tick >> "$STATE/runs.log" 2>&1 || true
     [ "$LEGACY_PREPROD" = 1 ] && "$HERE/preprod.sh" tick >> "$STATE/runs.log" 2>&1
 fi
 # Every runner PR's status block, from queue state (catches up PRs a missed update left stale). A dry run only logs.

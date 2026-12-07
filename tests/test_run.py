@@ -225,6 +225,7 @@ def test_dry_run_logs_and_stops(runner):
     assert claude_calls(runner) == [] and not any(c.startswith(("gh ", "inbox poll", "preprod", "versions"))
                                                   for c in runner.calls())
     assert "would poll the inbox, sync versions and tick preprod" in log
+    assert "dry run: would tick the QC loop" in log
     assert runner.status("engineerfamily/x") == "queued"
     assert not (runner.state / "worktrees/engineerfamily/x").exists()
 

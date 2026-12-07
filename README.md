@@ -45,7 +45,7 @@ Agents never push tags or run `install.sh`.
 | `health` | `health.py` | VPS health `check` and fixed-rule `clean` |
 | `preprod` | `preprod.sh` | Single-occupant preprod lock: deploy a PR, health-check it, release it |
 | `versions` | `versions.py` | Tags and GitHub releases for repos with `[release]`: `sync`, `promote`, `status` (see Versions and releases) |
-| `qc` | `qc.py` | Browser-QC loop: `open`/`close` (the owner's), `status`, `stage`/`teardown` (the runner's; see Unattended loop) |
+| `qc` | `qc.py` | Browser-QC loop: `open`/`close` (the owner's), `status`, `stage`/`teardown`/`tick` (the runner's; see Unattended loop) |
 | `run` | `run.sh` | The cron entry (manager) |
 | `check-commands` | `commands_diff.py` | How the repos' `.claude/commands` differ once repo names, base branches and validate commands are swapped for placeholders |
 | `version` | | The installed tag |
@@ -261,11 +261,41 @@ site's `origin`. In the site's dev clone (`AGENT_REPO`), it runs `make preprod-d
 floating at their newest tags (not the tag's pins, so a child fix needs no pins PR each round). Then it runs the `[qc]`
 seed and the `[preprod]` health checks, and records each `/srv/<name>-preprod` `HEAD`. If any step fails, it runs
 `preprod-down` and exits non-zero, naming the step. Before releasing, check that `make prod-changes v=<tag>` matches
-the tested commits. Each batch expires `ttl_minutes` after staging and is then torn down (part 2's tick).
+the tested commits. Each batch expires `ttl_minutes` after staging and is then torn down (by `qc tick`).
 Staging only ever runs `preprod-deploy` and `preprod-down`. It takes `browser-qc.lock` without waiting: while the
 interactive helper runs, `stage` exits 4. The helper refuses to start while the loop has a batch staged. State is
-`~/.local/state/agent-runner/qc/loop.json` (0600). Each change adds a `qc:` line to `runs.log`. Deploy and seed output
-goes to `qc/stage.log`.
+`~/.local/state/agent-runner/qc/loop.json` (0600). Each change adds a `qc:` line to `runs.log`. Deploy output goes to
+`qc/stage.log`. Seed output (stdout and stderr) is discarded, because `make` echoes the expanded member and the seed
+script can print it; a failed seed logs only `failed at seed: exit non-zero (seed output is discarded)`.
+
+**Rounds.** Each runner tick calls `qc tick`, which takes at most one step, so each one shows in `runs.log`:
+1. A staged batch whose `qc-ready` issue is closed: read the last `## Browser QC:` comment by a trusted inbox author
+   (`AGENT_INBOX_TRUSTED_AUTHORS`), tear down and record its `**Verdict:**`. No such report counts as `blocked`.
+   `approve` closes the loop with one notice (release with `make prod-release v=<tag>` after its go-live steps).
+   `changes` or `blocked` waits for the next tag, or after the last round closes the loop with a notice listing the
+   open findings.
+2. A staged batch past its expiry: tear down, close the issue and the loop as `expired`, with one notice.
+3. Nothing staged, no item of the site or its `components.toml` children `queued`, `running` or `awaiting-review`, and
+   the site's newest tag (or a child's) is newer than the last tested batch: stage it, count a round, and open a
+   `qc-ready` issue with the tag, commits, PRs since the last tested tag, `round N of M`, expiry and the skill path.
+A batch that fails to stage (the lock is held, a health check fails) notifies once and tries again next tick without
+using a round.
+
+**The QC agent on the PC.** One scheduled job, every 15 minutes, does nothing unless the inbox has an open `qc-ready`
+issue:
+
+```bash
+gh issue list --repo <inbox> --label qc-ready --state open --json number
+```
+
+If there is one, it starts the agent with [engineerfamily-browser-qc](skills/engineerfamily-browser-qc/SKILL.md) and the
+issue URL. For Codex, that's `codex exec` from Windows Task Scheduler, with the skill in `~/.agents/skills/`. For
+Claude, it's a scheduled task in the desktop app. The agent posts its report on the issue, closes it, and pushes fix
+plans with `**Queue:** yes`; the runner does the rest. The browser profile stays signed in to preprod as the dev test
+account, plus a second test account for join flows. The agent never gets VPS access.
+
+Cost: each round starts fresh from the skill, the issue and its PRs, not from earlier chat history, so a round costs
+about what one QC pass does (a report is ~2k tokens; a carried chat history would be 100k+).
 
 The site's `agents/runner.toml` (checked by the prod guard, like `[preprod]`):
 
