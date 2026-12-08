@@ -44,6 +44,20 @@ Its state directory is `~/.local/state/agent-runner-desktop`
 temporary VPS checkout and its own unit with
 `--remote-runner /abs/path/agent-runner --unit agent-runner-<name>`.
 
+The coordinator follows the release installed on the VPS, not plain `main`.
+After each dispatch it reads `agent-runner version` on the VPS (accepted only
+as `vX.Y.Z`). If the checkout is not at that tag, it fetches the tag from
+`origin` and runs `git merge --ff-only <tag>`. This happens only on `main`,
+only when HEAD is an ancestor of the tag, and never while a browser job runs.
+It never resets, stashes or forces, so local commits, another branch, a
+rolled-back VPS release, or a local edit to a file the release changes leave
+the checkout and running code unchanged. Uncommitted edits to other files are
+kept. After an update, it releases its lock, starts a detached `serve` of the
+new code the same way `start` does, and exits. If the new process does not
+take the lock, the old one keeps dispatching with auto-update off. `status`
+shows the last check (`update.json` in the state directory), and the log gets
+one line per new result. Turn it off with `start --no-auto-update`.
+
 ### Browser worker
 
 Browser QC with Claude runs in the Claude desktop app's built-in browser. The

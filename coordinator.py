@@ -41,6 +41,10 @@ __RUNNER__ version 2>&1 | sed 's/^/runner: /'
 __RUNNER__ qc status 2>&1
 __RUNNER__ browser-jobs status 2>&1 | sed 's/^/browser jobs: /'
 """
+REMOTE_VERSION = "__RUNNER__ version\n"
+RELEASE_TAG = re.compile(r"v\d+\.\d+\.\d+")
+# serve() asks main() to start the updated checkout once the lock is released.
+RESTART = "restart"
 
 
 def remote_script(template, runner=DEFAULT_RUNNER, unit=DEFAULT_UNIT):
@@ -79,16 +83,101 @@ def running(state):
         return not acquired
 
 
-def ssh_script(host, script):
+def ssh_script(host, script, **options):
     # Bytes, not text mode: on Windows text mode would send CRLF line endings to the remote shell.
     return subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "sh -s"],
-        input=script.encode(), timeout=30, check=False,
-    ).returncode
+        input=script.encode(), timeout=30, check=False, **options,
+    )
+
+
+def remote_version(host, runner=DEFAULT_RUNNER):
+    """The release tag installed on the VPS, or None unless it is exactly vX.Y.Z."""
+    result = ssh_script(host, remote_script(REMOTE_VERSION, runner),
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    version = (result.stdout or b"").decode(errors="replace").strip()
+    return version if result.returncode == 0 and RELEASE_TAG.fullmatch(version) else None
+
+
+def git(repo, *argv, timeout=60):
+    # Scoped to this checkout only: its code is already the code running here.
+    return subprocess.run(
+        ["git", "-c", f"safe.directory={Path(repo).as_posix()}", "-C", str(repo), *argv],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+        timeout=timeout, check=False, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+
+
+def commit_of(repo, ref):
+    result = git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def last_line(result):
+    lines = (result.stderr or result.stdout or "").strip().splitlines()
+    return lines[-1] if lines else f"exit {result.returncode}"
+
+
+def follow_release(repo, version):
+    """Fast-forward main in `repo` to release `version`; never reset, stash or force.
+
+    Returns (updated, result). Anything git refuses leaves the checkout as it was.
+    """
+    head = commit_of(repo, "HEAD")
+    tag = f"refs/tags/{version}"
+    if head and head == commit_of(repo, tag):
+        return False, f"up to date at {version}"
+    # No +: a local tag that differs from origin's is refused, not overwritten.
+    fetch = git(repo, "fetch", "--quiet", "--no-tags", "origin", f"{tag}:{tag}", timeout=120)
+    if fetch.returncode:
+        return False, f"fetch {version} failed: {last_line(fetch)}"
+    target = commit_of(repo, tag)
+    if head == target:
+        return False, f"up to date at {version}"
+    branch = git(repo, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+    if branch != "main":
+        return False, f"not updating to {version}: checkout is on {branch or 'a detached HEAD'}, not main"
+    if git(repo, "merge-base", "--is-ancestor", "HEAD", target).returncode:
+        return False, f"not updating to {version}: HEAD is not an ancestor of it"
+    merge = git(repo, "merge", "--ff-only", "--quiet", target)
+    if merge.returncode:
+        return False, f"fast-forward to {version} refused: {last_line(merge)}"
+    return True, f"updated to {version}"
+
+
+def check_update(args, state, repo=HERE):
+    """Follow the VPS release; record and log the result. True when the checkout moved."""
+    updated = False
+    try:
+        version = remote_version(args.ssh_host, args.remote_runner)
+        if version is None:
+            result = "VPS runner version unavailable or not a vX.Y.Z tag"
+        else:
+            updated, result = follow_release(repo, version)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        result = f"check failed: {exc}"
+    record_update(state, result)
+    return updated
+
+
+def record_update(state, result):
+    path = state / "update.json"
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8")).get("result")
+    except (OSError, ValueError, AttributeError):
+        previous = None
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps({
+        "checked": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "result": result,
+    }), encoding="utf-8")
+    pending.replace(path)
+    if result != previous:
+        print(f"auto-update: {result}", file=sys.stderr, flush=True)
 
 
 def tick(host, runner=DEFAULT_RUNNER, unit=DEFAULT_UNIT):
-    return ssh_script(host, remote_script(DISPATCH, runner, unit))
+    return ssh_script(host, remote_script(DISPATCH, runner, unit)).returncode
 
 
 def record_status(state, dispatch, browser):
@@ -103,75 +192,111 @@ def record_status(state, dispatch, browser):
 
 
 def serve(args, state):
+    # Retry briefly: a restarting coordinator or a `start` probe may hold the lock for a moment.
+    for _ in range(10):
+        with local_lock(state) as acquired:
+            if acquired:
+                return serve_locked(args, state)
+        time.sleep(0.2)
+    print("Desktop coordinator already running", file=sys.stderr)
+    return 1
+
+
+def serve_locked(args, state):
     stop = state / "stop"
-    with local_lock(state) as acquired:
-        if not acquired:
-            print("Desktop coordinator already running", file=sys.stderr)
-            return 1
-        stop.unlink(missing_ok=True)
-        (state / "status.json").unlink(missing_ok=True)
-        browser = None
-        next_tick = 0
-        try:
-            while not stop.exists():
-                now = time.monotonic()
-                if now >= next_tick:
-                    dispatch = "failed"
-                    try:
-                        if tick(args.ssh_host, args.remote_runner, args.unit) == 0:
-                            dispatch = "accepted or already active"
-                        else:
-                            print("VPS dispatch failed; will retry", file=sys.stderr, flush=True)
-                    except (OSError, subprocess.TimeoutExpired) as exc:
-                        print(f"VPS dispatch failed; will retry: {exc}", file=sys.stderr, flush=True)
-                    browser_status = "disabled"
-                    if args.browser_command_file:
-                        previous = browser.poll() if browser is not None else 0
-                        browser_status = "running" if previous is None else f"last exit {previous}"
-                    if args.browser_command_file and (browser is None or browser.poll() is not None):
-                        browser = subprocess.Popen([
-                            sys.executable, str(HERE / "browser_worker.py"), "tick",
-                            "--host", args.ssh_host, "--worker", args.browser_worker,
-                            "--command-file", str(args.browser_command_file.resolve()),
-                            "--remote-runner", args.remote_runner,
-                        ])
-                        if previous == 0:
-                            browser_status = "tick launched"
-                    record_status(state, dispatch, browser_status)
-                    next_tick = now + args.interval
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            # Let a claimed browser job finish and submit its result during a graceful stop.
-            if browser is not None:
-                browser.wait()
+    stop.unlink(missing_ok=True)
+    (state / "status.json").unlink(missing_ok=True)
+    browser = None
+    next_tick = 0
+    try:
+        while not stop.exists():
+            now = time.monotonic()
+            if now >= next_tick:
+                dispatch = "failed"
+                try:
+                    if tick(args.ssh_host, args.remote_runner, args.unit) == 0:
+                        dispatch = "accepted or already active"
+                    else:
+                        print("VPS dispatch failed; will retry", file=sys.stderr, flush=True)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    print(f"VPS dispatch failed; will retry: {exc}", file=sys.stderr, flush=True)
+                # Restart only between browser jobs, so a claimed job is never cut short.
+                if (args.auto_update and (browser is None or browser.poll() is not None)
+                        and check_update(args, state)):
+                    return RESTART
+                browser_status = "disabled"
+                if args.browser_command_file:
+                    previous = browser.poll() if browser is not None else 0
+                    browser_status = "running" if previous is None else f"last exit {previous}"
+                if args.browser_command_file and (browser is None or browser.poll() is not None):
+                    browser = subprocess.Popen([
+                        sys.executable, str(HERE / "browser_worker.py"), "tick",
+                        "--host", args.ssh_host, "--worker", args.browser_worker,
+                        "--command-file", str(args.browser_command_file.resolve()),
+                        "--remote-runner", args.remote_runner,
+                    ])
+                    if previous == 0:
+                        browser_status = "tick launched"
+                record_status(state, dispatch, browser_status)
+                next_tick = now + args.interval
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # Let a claimed browser job finish and submit its result during a graceful stop.
+        if browser is not None:
+            browser.wait()
     return 0
 
 
-def start(args, state):
-    if running(state):
-        print("Desktop coordinator already running")
-        return 0
+def run_serve(args, state):
+    """Serve; after an auto-update, hand over to a fresh detached `serve` of the new code."""
+    while True:
+        code = serve(args, state)
+        if code != RESTART:
+            return code
+        # serve() has released the lock, so the new process can take it; the lock rules out two.
+        if launch(args, state):
+            print("auto-update: restarted on the updated checkout", file=sys.stderr, flush=True)
+            return 0
+        # Keep dispatching with the code already loaded rather than leave no coordinator.
+        args.auto_update = False
+        record_update(state, "updated, but the new coordinator did not start; "
+                             "running the previous code with auto-update off until restarted")
+
+
+def launch(args, state):
+    """Start a detached `serve` and wait until it holds the lock."""
     command = [sys.executable, str(Path(__file__).resolve()), "serve", "--ssh-host",
                args.ssh_host, "--interval", str(args.interval),
                "--remote-runner", args.remote_runner, "--unit", args.unit]
     if args.browser_command_file:
         command += ["--browser-command-file", str(args.browser_command_file.resolve()),
                     "--browser-worker", args.browser_worker]
+    if not args.auto_update:
+        command.append("--no-auto-update")
     options = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
                if os.name == "nt" else {"start_new_session": True})
-    log = state / "coordinator.log"
-    with log.open("ab") as stream:
+    with (state / "coordinator.log").open("ab") as stream:
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream,
                                  stderr=subprocess.STDOUT, **options)
-        for _ in range(50):
-            if running(state):
-                print(f"Desktop coordinator running. Log: {log}")
-                return 0
-            if child.poll() is not None:
-                break
-            time.sleep(0.1)
+    for _ in range(50):
+        if running(state):
+            return True
+        if child.poll() is not None:
+            return False
+        time.sleep(0.1)
+    return False
+
+
+def start(args, state):
+    if running(state):
+        print("Desktop coordinator already running")
+        return 0
+    log = state / "coordinator.log"
+    if launch(args, state):
+        print(f"Desktop coordinator running. Log: {log}")
+        return 0
     print(f"Desktop coordinator did not start. See {log}", file=sys.stderr)
     return 1
 
@@ -212,6 +337,8 @@ def main(argv=None):
             command.add_argument("--browser-command-file", type=Path)
             command.add_argument("--browser-worker", default=os.environ.get("COMPUTERNAME")
                                  or os.environ.get("HOSTNAME") or "desktop")
+            command.add_argument("--no-auto-update", dest="auto_update", action="store_false",
+                                 help="do not fast-forward this checkout to the VPS release")
     commands.add_parser("stop")
     args = parser.parse_args(argv)
     state = state_dir()
@@ -224,6 +351,9 @@ def main(argv=None):
             receipt = state / "status.json"
             if active and receipt.is_file():
                 print(receipt.read_text(encoding="utf-8"))
+            update = state / "update.json"
+            if update.is_file():
+                print(f"auto-update: {update.read_text(encoding='utf-8')}")
             if args.remote:
                 sys.stdout.flush()
                 ssh_script(args.ssh_host, remote_script(REMOTE_STATUS, args.remote_runner, args.unit))
@@ -243,7 +373,7 @@ def main(argv=None):
         if args.browser_command_file and not args.browser_command_file.is_file():
             parser.error("--browser-command-file must exist")
         if args.command == "serve":
-            return serve(args, state)
+            return run_serve(args, state)
         return start(args, state)
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"Desktop coordinator: {exc}", file=sys.stderr)
