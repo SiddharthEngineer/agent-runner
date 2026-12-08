@@ -177,7 +177,7 @@ nothing when preprod is free or still held; `agent-runner preprod status` still 
 Every 5 minutes, for every registered repo, with at most one Claude run at a time (a `flock` on `run.lock`):
 1. **Upkeep:** inbox replies (`inbox.py poll`), closing the notices of items that are `done` or `cancelled`
    (`inbox.py sweep`), queue intake for opted-in repos (`intake.py scan`, before the next-item pick so a plan pushed now
-   can start this tick), your `/fix` PR comments (`prcomments.py scan`, see Day to day), tags for merged PRs
+   can start this tick), your `/fix` PR comments (`prcomments.py scan`, see Day to day), tags for CI-green release batches
    (`versions.py sync`).
 2. **Health gate:** while `health.py gate` says disk is critical, no Claude run starts (upkeep above still ran). Then the
    first stage with work runs, and the tick ends. Review (`awaiting-review`) has priority over the resolver
@@ -261,7 +261,7 @@ agent-runner qc close [--why TEXT]                       # the owner's: tears do
 
 While a loop is open, the runner calls `qc stage <tag>` and `qc teardown`. `stage` accepts only a `vX.Y.Z` tag on the
 site's `origin`. In the site's dev clone (`AGENT_REPO`), it runs `make preprod-deploy ref=<tag>` with the children
-floating at their newest tags (not the tag's pins, so a child fix needs no pins PR each round). Then it runs the `[qc]`
+pinned to the candidate's components.toml. Update the site's pins and create a new site tag to include a child fix. Then it runs the `[qc]`
 seed and the `[preprod]` health checks, and records each `/srv/<name>-preprod` `HEAD`. If any step fails, it runs
 `preprod-down` and exits non-zero, naming the step. Before releasing, check that `make prod-changes v=<tag>` matches
 the tested commits. Each batch expires `ttl_minutes` after staging and is then torn down (by `qc tick`).

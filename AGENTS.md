@@ -52,3 +52,7 @@ Seeded on 2026-10-19 from Strelitzia `scripts/agent/` at c4873de. Since the cuto
 - Agents never push tags or edit releases. Only the runner's `versions sync` does, for repos with `[release]`.
 - Tests never touch the real config or state dirs: set `HOME`/`AGENT_RUNNER_STATE` to a temp dir.
 - Never put secrets, personal data or job data in an inbox issue, a plan or a log line.
+
+## Landing changes
+
+Use the configured base branch. Push narrowly scoped docs, plans, and roadmap edits directly after validation with a normal fast-forward push. Use two substantive files and 25 changed lines as the ceiling, excluding plan bookkeeping. Changes to auth, permissions, data, CI, deploys, release controls, or runner behavior require a PR regardless of size. Once the installed release tooling supports direct code commits, small reversible runtime fixes can also go direct if they pass the same limits and risk gate. Merge reviewed PRs after independent review and green CI. Run any browser acceptance checks against the tagged release batch.
