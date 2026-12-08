@@ -89,12 +89,15 @@ def load() -> dict | None:
 
 
 def save(loop: dict) -> None:
-    """Write loop.json atomically with 0600 permissions."""
-    path = loop_path()
+    write_record(loop_path(), loop)
+
+
+def write_record(path: Path, data: dict) -> None:
+    """Write a QC record atomically with 0600 permissions."""
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump(loop, f, indent=2)
+        json.dump(data, f, indent=2)
         f.write("\n")
     os.replace(tmp, path)
 
@@ -244,7 +247,7 @@ def cmd_stage(tag: str) -> int:
         log(f"staging {tag} on preprod for {name}")
         step = "deploy"
         try:
-            make(path, "preprod-deploy", f"ref={tag}")  # children float at their newest tags (plan Decision 2)
+            make(path, "preprod-deploy", f"ref={tag}", "pinned=1")
             if seed:
                 step = "seed"
                 run_step(["bash", "-c", seed], discard=True)
@@ -262,7 +265,7 @@ def cmd_stage(tag: str) -> int:
             raise Fail(f"stage failed at {step}") from exc
         staged = now()
         loop["batch"] = {"tag": tag, "commits": found, "staged": iso(staged),
-                         "expires": iso(staged + timedelta(minutes=qc_cfg.ttl_minutes)), "issue": None}
+                         "expires": iso(staged + timedelta(minutes=qc_cfg.ttl_minutes)), "issue": None, "pinned": True}
         save(loop)
     log(f"staged {tag} on preprod until {loop['batch']['expires']}")
     return 0
@@ -324,7 +327,6 @@ IN_FLIGHT = ("queued", "running", "awaiting-review")
 SKILL = "skills/engineerfamily-browser-qc/SKILL.md in SiddharthEngineer/agent-runner"
 REPORT = "## Browser QC:"
 VERDICT_RE = re.compile(r"\*\*Verdict:\*\*\s*`?(approve|changes|blocked)\b", re.I)
-PR_RE = re.compile(r"#\d+")
 MAX_FINDINGS = 1500
 
 
@@ -372,10 +374,10 @@ def newer(tag: str | None, old: str | None) -> bool:
 
 
 def merged(path: Path, since: str | None, tag: str) -> list[str]:
-    """PR subjects on the first-parent line up to <tag> since <since> (merge and squash merges both name `#N`)."""
+    """PR and direct commit subjects on the first-parent line up to the tag."""
     rng = [f"{since}..{tag}"] if since else ["-n", "20", tag]
-    out = git(path, "log", "--first-parent", "--format=%s", *rng)
-    return [line for line in out.stdout.splitlines() if PR_RE.search(line)] if out.returncode == 0 else []
+    out = git(path, "log", "--first-parent", "--format=%h %s", *rng)
+    return out.stdout.splitlines() if out.returncode == 0 else []
 
 
 def notify(loop: dict, title: str, body: str) -> None:
@@ -396,8 +398,8 @@ def ready_body(loop: dict, batch: dict) -> str:
     lines = [f"Browser QC for **{loop['repo']} {batch['tag']}**, round {batch['round']} of {loop['rounds']}.", "",
              "**Commits on preprod:**", *(f"- {n} `{sha}`" for n, sha in batch.get("commits", {}).items())]
     if kids:
-        lines += ["", "**Children (newest tags):** " + ", ".join(f"{n} {t}" for n, t in kids.items())]
-    lines += ["", "**PRs merged since the last tested tag:**"]
+        lines += ["", "**Child pins:** " + ", ".join(f"{n} {t}" for n, t in kids.items())]
+    lines += ["", "**Changes since the last tested tag:**"]
     prs = batch.get("prs") or {}
     lines += [f"- {n}: {s}" for n, subjects in prs.items() for s in subjects] or ["- none found"]
     lines += ["", f"**Expires:** {batch['expires']}; the runner tears preprod down then.", "",
@@ -420,13 +422,16 @@ def open_ready(loop: dict, batch: dict) -> int:
     return 0
 
 
-def read_report(comments: list) -> tuple[str, str]:
+def read_report(comments: list, tag: str, round_number: int) -> tuple[str, str]:
     """(verdict, findings) from the last trusted `## Browser QC:` comment; no report is `blocked`."""
     replies, _ = inbox.answer_comments(comments, inbox.trusted_authors())
     reports = [body for body in replies if body.lstrip().startswith(REPORT)]
     if not reports:
         return "blocked", "No `## Browser QC:` report by a trusted author on the issue."
-    report = reports[-1]
+    report = reports[-1].lstrip()
+    heading = report.splitlines()[0].strip()
+    if not re.fullmatch(rf"{REPORT} {re.escape(tag)} \(round {round_number} of [1-9][0-9]*\)", heading):
+        return "blocked", f"Browser QC report does not match {tag} round {round_number}."
     m = VERDICT_RE.search(report)
     found, keep = [], False
     for line in report.splitlines():
@@ -443,6 +448,36 @@ def read_report(comments: list) -> tuple[str, str]:
     return (m[1].lower() if m else "blocked"), findings
 
 
+def verify_release(tag: str) -> None:
+    """Require approved browser evidence for the site tag and every pinned commit."""
+    if not TAG_RE.fullmatch(tag):
+        raise Fail("verify-release requires a version tag")
+    receipt = qc_dir() / f"approved-{tag}.json"
+    if not receipt.is_file():
+        raise Fail(f"no approved browser QC receipt for {tag}")
+    approval = json.loads(receipt.read_text())
+    site = site_dir("engineerfamily")
+    manifest = git(site, "show", f"refs/tags/{tag}:components.toml")
+    if manifest.returncode:
+        raise Fail(f"cannot read component pins for {tag}")
+    pins = [("engineerfamily", "origin", tag)]
+    for component in tomllib.loads(manifest.stdout).values():
+        repo = component["repo"]
+        pins.append((repo.rsplit("/", 1)[-1], f"https://github.com/{repo}.git", component["tag"]))
+    expected = {}
+    for name, remote, pin in pins:
+        ref = f"refs/tags/{pin}"
+        result = git(site, "ls-remote", "--exit-code", remote, ref, f"{ref}^{{}}")
+        refs = dict(line.split()[::-1] for line in result.stdout.splitlines())
+        sha = refs.get(f"{ref}^{{}}", refs.get(ref))
+        if result.returncode or not sha:
+            raise Fail(f"cannot resolve {name} {pin} on its origin")
+        expected[name.lower()] = sha
+    tested = {name.lower(): sha for name, sha in approval["commits"].items()}
+    if expected != tested:
+        raise Fail(f"approved browser QC commits do not match {tag} and its pins")
+
+
 def finish(loop: dict, batch: dict, verdict: str, findings: str) -> None:
     """Record the torn-down batch's verdict, then close the loop with one notice, or wait for the next tag."""
     loop = open_loop()
@@ -451,6 +486,8 @@ def finish(loop: dict, batch: dict, verdict: str, findings: str) -> None:
                             "findings": findings, "at": iso(now())})
     tag, link = batch["tag"], f"\n\nQC issue: {batch['issue']}" if batch.get("issue") else ""
     if verdict == "approve":
+        if batch.get("commits") and batch.get("pinned") and loop["repo"] == "engineerfamily":
+            write_record(qc_dir() / f"approved-{tag}.json", {"commits": batch["commits"], "issue": batch.get("issue")})
         why, title = f"{tag} approved", f"{tag} approved by browser QC"
         body = (f"{tag} approved by browser QC; release with `make prod-release v={tag}` after its go-live steps."
                 + link)
@@ -484,7 +521,7 @@ def tick_batch(loop: dict, batch: dict) -> int:
             log(f"reading {batch['issue']} failed: {exc}")
     tag = batch["tag"]
     if state == "CLOSED":
-        verdict, findings = read_report(comments)
+        verdict, findings = read_report(comments, tag, batch["round"])
         cmd_teardown(f"browser QC verdict {verdict}")
         finish(loop, batch, verdict, findings)
         return 0
@@ -505,7 +542,7 @@ def tick_batch(loop: dict, batch: dict) -> int:
 
 
 def tick_next(loop: dict) -> int:
-    """Stage the newest tag if it (or a child's) is newer than the last tested batch and nothing is in flight."""
+    """Stage the newest site tag if it is newer than the last tested batch and nothing is in flight."""
     if loop["round"] >= loop["rounds"]:
         return 0
     name = loop["repo"]
@@ -520,16 +557,16 @@ def tick_next(loop: dict) -> int:
         return 0
     tag = site_tags[-1]
     clones = {k: c for k in kids if (c := child_clone(k)) is not None}
-    child_tags = {}
-    for k, clone in clones.items():
+    manifest = git(path, "show", f"refs/tags/{tag}:components.toml")
+    if manifest.returncode:
+        raise Fail(f"{tag} has no components.toml")
+    child_tags = {component["repo"].rpartition("/")[2].lower(): component["tag"]
+                  for component in tomllib.loads(manifest.stdout).values()}
+    for clone in clones.values():
         git(clone, "fetch", "-q", "--tags", "origin")
-        found = remote_tags(clone)
-        if found:
-            child_tags[k] = found[-1]
     last = loop["history"][-1] if loop["history"] else None
     old_kids = (last or {}).get("children") or {}
-    if last and not newer(tag, last["tag"]) and not any(old_kids.get(k) and newer(t, old_kids[k])
-                                                        for k, t in child_tags.items()):
+    if last and not newer(tag, last["tag"]):
         return 0
     try:
         cmd_stage(tag)
@@ -547,7 +584,7 @@ def tick_next(loop: dict) -> int:
     prs = {name: merged(path, last["tag"] if last else (prev[-1] if prev else None), tag)}
     for k, t in child_tags.items():
         since = old_kids.get(k)
-        if since != t:
+        if since != t and k in clones:
             prs[k] = merged(clones[k], since, t)
     loop = open_loop()
     loop.pop("stage_failed", None)
@@ -600,6 +637,13 @@ def cmd_status(as_json: bool) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) == 2 and argv[0] == "--verify-release":
+        try:
+            verify_release(argv[1])
+        except (Fail, OSError, ValueError, KeyError) as exc:
+            print(f"qc: {exc}", file=sys.stderr)
+            return 1
+        return 0
     p = argparse.ArgumentParser(prog="qc.py", description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     o = sub.add_parser("open")

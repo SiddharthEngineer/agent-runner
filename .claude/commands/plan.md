@@ -46,6 +46,7 @@ took 19–73 turns; plans touching 22–49 files took 100–180 turns and most o
 # Plan: <Title>
 **Status:** ❌ Not started | 🔄 In progress | ✅ Complete (YYYY-MM-DD)
 **Risk:** low | review (one-line reason)
+**Landing:** direct | pr (per AGENTS.md, with exact files and validation)
 **Issue:** #n (optional)
 **Depends on:** <slug> (optional; an earlier part of a split plan)
 **Queue:** yes | no [at <ISO time with Z>] [after <repo>/<slug>] (optional; repos with `[intake] enabled` queue it on push)

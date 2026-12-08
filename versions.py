@@ -2,13 +2,13 @@
 """Version tags and GitHub releases for a repo whose runner.toml has `[release]`.
 
 Usage:
-  versions.py sync <repo> [--dry-run]                          tag the PRs merged since the newest tag; update the pre-release
+  versions.py sync <repo> [--dry-run]                          tag a CI-green batch since the newest tag; update the pre-release
   versions.py promote <repo> [<tag>] [--next-major] [--dry-run] make release vX.Y full and Latest on <tag> (default: newest)
   versions.py status <repo>                                    newest tag, open pre-release, newest full release
 
 Rules (plan runner-15-versions):
-- Every PR merged to the base gets the next patch tag (`v1.4.3` → `v1.4.4`) on its merge commit. One sync makes at most
-  one tag, on the newest merge commit, and its message lists every PR it covers.
+- Sync tags the checked base tip when the range contains a merged PR or a deployable direct commit.
+  The tag records the PRs and direct commits in the batch.
 - Each minor version has one GitHub release titled `vX.Y`: a pre-release on the minor's newest tag while it collects
   patches, its notes listing every patch newest first. `promote` (the user's `make prod-release`) makes it a full, Latest
   release; the next merge then starts `vX.(Y+1).0`, or `v(X+1).0.0` after `promote --next-major`.
@@ -140,7 +140,7 @@ def tag_info(repo: Repo, tag: str) -> tuple[str, list[str], bool]:
     if kind != "tag":
         return date, [], False
     lines = contents.splitlines()
-    return date, [line for line in lines if re.match(r"#\d+ ", line)], TAGGED_BY in lines
+    return date, [line for line in lines if re.match(r"(?:#\d+|Commit [0-9a-f]+) ", line)], TAGGED_BY in lines
 
 
 def notes(repo: Repo, mnr: str, upto: str) -> str:
@@ -168,11 +168,11 @@ def body(repo: Repo, rel: dict) -> str:
     return json.loads(gh("release", "view", rel["tagName"], "--repo", repo.github, "--json", "body")).get("body") or ""
 
 
-def pending(repo: Repo, newest: str) -> list[dict]:
+def pending(repo: Repo, newest: str, target: str | None = None) -> list[dict]:
     """PRs merged to the base whose merge commit is on origin/<base> but not in <newest>, oldest merge first."""
     prs = json.loads(gh("pr", "list", "--repo", repo.github, "--state", "merged", "--base", repo.base, "--limit", "100",
                         "--json", "number,title,mergeCommit,mergedAt") or "[]")
-    untagged = commits(repo, newest, f"origin/{repo.base}")
+    untagged = commits(repo, newest, target or f"origin/{repo.base}")
     out = [{**pr, "sha": pr["mergeCommit"]["oid"]} for pr in prs
            if (pr.get("mergeCommit") or {}).get("oid") in untagged]
     return sorted(out, key=lambda pr: pr.get("mergedAt") or "")
@@ -213,15 +213,31 @@ def sync(repo: Repo, dry_run: bool) -> int:
     if rel is None and not tag_info(repo, newest)[2]:
         raise waiting(repo, newest)
 
-    prs = pending(repo, newest)
-    if prs:
+    base = f"origin/{repo.base}"
+    target = git(repo, "rev-parse", base).stdout.strip()
+    if git(repo, "merge-base", "--is-ancestor", newest, target, check=False).returncode:
+        raise Fail(f"{newest} is not an ancestor of {base}")
+    prs = pending(repo, newest, target)
+    tracked = {pr["sha"] for pr in prs}
+    direct = []
+    for line in git(repo, "log", "--first-parent", "--no-merges", "--format=%H %s",
+                    f"{newest}..{target}").stdout.splitlines():
+        sha, _, subject = line.partition(" ")
+        if sha not in tracked:
+            direct.append(f"Commit {sha[:12]} {subject}")
+    paths = git(repo, "diff", "--name-only", newest, target).stdout.splitlines()
+    deployable = any(not (path.endswith(".md") or path.startswith("docs/")) for path in paths)
+    if prs or (direct and deployable):
+        runs = json.loads(gh("run", "list", "--repo", repo.github, "--workflow", "CI",
+                             "--commit", target, "--event", "push",
+                             "--json", "status,conclusion") or "[]")
+        if not runs or runs[0] != {"status": "completed", "conclusion": "success"}:
+            say(dry_run, f"wait for green push CI on {target[:12]}")
+            return 0
         if rel is None:  # the runner's own tag whose release failed last time: patch on, the release is made below
             rel = {"isPrerelease": True}
-        target = prs[-1]["sha"]
-        in_target = commits(repo, newest, target)
-        prs = [pr for pr in prs if pr["sha"] in in_target]
         new = next_tag(newest, rel, "" if rel["isPrerelease"] else body(repo, rel))
-        listed = [f"#{pr['number']} {pr['title']}" for pr in reversed(prs)]
+        listed = [f"#{pr['number']} {pr['title']}" for pr in reversed(prs)] + direct
         say(dry_run, f"tag {new} on {target[:7]} ({', '.join(listed)}) and push it")
         if dry_run:
             return 0

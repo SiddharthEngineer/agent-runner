@@ -43,6 +43,8 @@ def flag(name):
     return None
 if args[:2] == ["pr", "list"]:
     print(json.dumps(state["prs"]))
+elif args[:2] == ["run", "list"]:
+    print(json.dumps(state.get("ci", [{"status": "completed", "conclusion": "success"}])))
 elif args[:2] == ["release", "list"]:
     print(json.dumps([{k: r[k] for k in ("name", "tagName", "isPrerelease", "isLatest")} for r in state["releases"]]))
 elif args[:2] == ["release", "view"]:
@@ -232,10 +234,28 @@ def test_untagged_minor_waits_for_promote(tmp_path):
     assert sorted(w.remote_tags()) == ["v1.4.3"] and w.writes() == []
 
 
-def test_direct_commits_do_not_tag(world):
-    world.commit("hotfix straight to main")
+def test_direct_runtime_commit_tags_after_push_ci(world):
+    sha = world.commit("hotfix straight to main")
+    state = json.loads(world.state.read_text())
+    state["ci"] = [{"status": "in_progress", "conclusion": ""}]
+    world.state.write_text(json.dumps(state))
+    waiting = world.run("sync", "demo")
+    assert waiting.returncode == 0 and "wait for green push CI" in waiting.stdout
+    assert sorted(world.remote_tags()) == ["v1.4.3"]
+    state.pop("ci")
+    world.state.write_text(json.dumps(state))
     assert world.run("sync", "demo").returncode == 0
-    assert sorted(world.remote_tags()) == ["v1.4.3"] and world.writes() == []
+    assert world.tag_commit("v1.5.0") == sha
+    assert f"Commit {sha[:12]} hotfix straight to main" in world.releases()[0]["body"]
+
+
+def test_direct_docs_do_not_tag(world):
+    (world.work / "README.md").write_text("Docs")
+    world.git("add", "README.md")
+    world.git("commit", "-m", "docs only")
+    world.git("push", "origin", "HEAD:main")
+    assert world.run("sync", "demo").returncode == 0
+    assert sorted(world.remote_tags()) == ["v1.4.3"]
 
 
 def test_dry_run_pushes_nothing(world):

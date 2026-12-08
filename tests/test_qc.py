@@ -159,7 +159,9 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_INBOX_REPO", "o/inbox")
     monkeypatch.setenv("AGENT_INBOX_TRUSTED_AUTHORS", "owner")
     monkeypatch.delenv("NTFY_TOPIC", raising=False)
-    monkeypatch.delenv("STUB_COMPONENTS", raising=False)
+    components = tmp_path / "default-components.toml"
+    components.write_text("")
+    monkeypatch.setenv("STUB_COMPONENTS", str(components))
     monkeypatch.setattr(qc, "HEALTH_DELAY", 0)
     assert qc.main(["open", "--repo", "engineerfamily"]) == 0
     return log
@@ -172,7 +174,7 @@ def calls(log: Path) -> list[str]:
 def test_stage_runs_deploy_seed_health_in_order(site, tmp_path, capsys):
     assert qc.main(["stage", "v1.7.6"]) == 0
     assert calls(site) == [
-        f"make -C {tmp_path / 'engineerfamily'} preprod-deploy ref=v1.7.6",
+        f"make -C {tmp_path / 'engineerfamily'} preprod-deploy ref=v1.7.6 pinned=1",
         "seed dev@example.test",
         "curl https://preprod.example.test/healthz",
     ]
@@ -307,7 +309,9 @@ def arg(call: list[str], flag: str) -> str:
 def report(tmp_path, verdict: str | None, author: str = "owner", state: str = "CLOSED", findings: str = "") -> None:
     comments = []
     if verdict is not None:
-        body = (f"## Browser QC: v1.7.6 (round 1 of 2)\n**Verdict:** {verdict}\n**Batch:** …\n\n"
+        loop = json.loads((tmp_path / "state" / "qc" / "loop.json").read_text())
+        batch = loop["batch"]
+        body = (f"## Browser QC: {batch['tag']} (round {batch['round']} of {loop['rounds']})\n**Verdict:** {verdict}\n**Batch:** …\n\n"
                 f"**Findings:** {findings}\n**Left for you:** nothing")
         comments.append({"author": {"login": author}, "body": body})
     (tmp_path / "issue.json").write_text(json.dumps({"state": state, "comments": comments}))
@@ -336,11 +340,11 @@ def test_tick_rounds_changes_then_approve(site, tmp_path, capsys):
     assert tick() == 0
     loop = status(capsys)
     assert loop["round"] == 1 and loop["batch"]["tag"] == "v1.7.6"
-    assert made(site) == [f"make -C {tmp_path / 'engineerfamily'} preprod-deploy ref=v1.7.6"]
+    assert made(site) == [f"make -C {tmp_path / 'engineerfamily'} preprod-deploy ref=v1.7.6 pinned=1"]
     [ready] = created(tmp_path, "qc-ready")
     body = arg(ready, "--body")
     assert "v1.7.6" in arg(ready, "--title") and "round 1 of 2" in body
-    assert "sha-Strelitzia-preprod" in body and "Fix the join page (#12)" in body and "chore" not in body
+    assert "sha-Strelitzia-preprod" in body and "Fix the join page (#12)" in body and "chore without a PR" in body
     assert loop["batch"]["expires"] in body and "engineerfamily-browser-qc/SKILL.md" in body
     assert "preprod.example.test" not in body and "dev@example.test" not in body
     assert loop["batch"]["issue"] == "https://github.com/o/inbox/issues/41"
@@ -449,7 +453,7 @@ def test_held_lock_blocks_without_a_round(site, tmp_path, capsys):
     assert len(created(tmp_path, "agent-notice")) == 1
 
 
-def test_newer_child_tag_starts_a_round(site, tmp_path, monkeypatch, capsys):
+def test_newer_child_tag_waits_for_a_new_site_pin(site, tmp_path, monkeypatch, capsys):
     components = tmp_path / "components.toml"
     components.write_text('[strelitzia]\nrepo = "o/Strelitzia"\ntag = "v1.2.11"\n')
     monkeypatch.setenv("STUB_COMPONENTS", str(components))
@@ -466,7 +470,12 @@ def test_newer_child_tag_starts_a_round(site, tmp_path, monkeypatch, capsys):
     (tmp_path / "tags" / "strelitzia").write_text("v1.2.12\nv1.2.13\n")
     assert tick() == 0
     loop = status(capsys)
-    assert loop["round"] == 2 and loop["batch"]["tag"] == "v1.7.6"
+    assert loop["round"] == 1 and loop["batch"] is None
+    (tmp_path / "tags" / "engineerfamily").write_text("v1.7.6\nv1.7.7\n")
+    components.write_text('[strelitzia]\nrepo = "o/Strelitzia"\ntag = "v1.2.13"\n')
+    assert tick() == 0
+    loop = status(capsys)
+    assert loop["round"] == 2 and loop["batch"]["tag"] == "v1.7.7"
     assert loop["batch"]["children"] == {"strelitzia": "v1.2.13"}
     assert "strelitzia: Fix the join page (#12)" in arg(created(tmp_path, "qc-ready")[-1], "--body")
 
