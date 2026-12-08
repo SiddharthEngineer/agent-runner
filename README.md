@@ -48,7 +48,7 @@ Agents never push tags or run `install.sh`.
 | `qc` | `qc.py` | Browser-QC loop: `open`/`close` (the owner's), `status`, `stage`/`teardown`/`tick` (the runner's; see Unattended loop), `expire` (the VPS timer during desktop dispatch) |
 | `browser-jobs` | `browser_jobs.py` | `claim`/`submit`/`status` of a staged batch by a desktop browser worker (SQLite leases in `$STATE/qc/`) |
 | `browser-worker` | `browser_worker.py` | One desktop browser job: claim, run the local adapter, submit (see `agents/PORTABLE-RUNNER.md`) |
-| `coordinator` | `coordinator.py` | Desktop dispatch: `start`/`status [--remote]`/`stop` (Windows: `scripts\coordinator.cmd`) |
+| `coordinator` | `coordinator.py` | Desktop dispatch: `start [--no-auto-update]`/`status [--remote]`/`stop` (Windows: `scripts\coordinator.cmd`); fast-forwards its `main` checkout to the VPS's installed release |
 | `run` | `run.sh` | The cron entry (manager) |
 | `check-commands` | `commands_diff.py` | How the repos' `.claude/commands` differ once repo names, base branches and validate commands are swapped for placeholders |
 | `version` | | The installed tag |
